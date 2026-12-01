@@ -483,10 +483,10 @@ class TestWorkflowFile(unittest.TestCase):
         self.assertNotIn("*/15", self.y)
         self.assertIn("issues:\n    types: [opened, labeled]", self.y)
         # event runs for issues without the task label are skipped before any runner starts
-        self.assertIn("if: github.event_name != 'issues' || contains(github.event.issue.labels.*.name, 'task')", self.y)
+        self.assertIn("if: github.event_name != 'issues' || (contains(github.event.issue.labels.*.name, 'task') || contains(github.event.issue.labels.*.name, 'pipeline') || contains(github.event.issue.labels.*.name, 'deep'))", self.y)
         self.assertIn("workflow_dispatch:", self.y)
         self.assertIn("ubuntu-24.04", self.y)          # Python 3.12 ships in this image
-        self.assertNotIn("pip", self.y)
+        self.assertNotIn("pip install", self.y)
         self.assertNotIn("setup-python", self.y)
         self.assertEqual(len(re.findall(r"^    runs-on:", self.y, re.M)), 1)   # single job
 

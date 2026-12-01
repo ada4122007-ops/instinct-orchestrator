@@ -43,12 +43,14 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
 from .agent import RESULT_ACCEPTANCE  # noqa: F401  (documented result contract)
 from .modelclient import DEFAULT_KEY_ENV
+from .pipeline import Pipeline
 from .service import Service, build_client, load_config, ConfigError
 from .submit import submit as submit_task
 
@@ -173,6 +175,11 @@ def settings(env):
     return {
         "token": token, "repo": repo, "allow_mock": allow_mock,
         "label": (env.get("TASK_LABEL") or "task").strip(),
+        "pipeline_labels": [l.strip() for l in (env.get("PIPELINE_LABELS") or "pipeline,deep").split(",")
+                            if l.strip()],
+        "pipeline_max_steps": _int_env(env, "PIPELINE_MAX_STEPS", 5, 1, 8),
+        "pipeline_max_calls": _int_env(env, "PIPELINE_MAX_CALLS", 16, 2, 100),
+        "pipeline_max_seconds": _int_env(env, "PIPELINE_MAX_SECONDS", 300, 10, 3600),
         "max_issues": _int_env(env, "MAX_ISSUES_PER_RUN", 5, 1, 50),
         "issue_timeout": _int_env(env, "ISSUE_TIMEOUT", 120, 1, 3600),
         "max_attempts": _int_env(env, "MAX_ATTEMPTS", 2, 1, 10),
@@ -253,6 +260,65 @@ def _nonempty_answer(ctx):
     return ok, [] if ok else ["answer is missing or empty"]
 
 
+def _list_issues(api, cfg):
+    """Issues with the task label or any pipeline label, merged, oldest first."""
+    merged = {}
+    for label in [cfg["label"]] + [l for l in cfg["pipeline_labels"] if l != cfg["label"]]:
+        for issue in api.open_task_issues(label):
+            n = issue.get("number")
+            if isinstance(n, int) and n not in merged:
+                merged[n] = issue
+    return [merged[n] for n in sorted(merged)]
+
+
+def issue_mode(issue, cfg):
+    """'pipeline' if the issue carries a pipeline label, else the single-call 'single'."""
+    names = {(l or {}).get("name") for l in issue.get("labels") or []}
+    return "pipeline" if names & set(cfg["pipeline_labels"]) else "single"
+
+
+def _step_lines(result):
+    lines = []
+    pl = result.get("planner") or {}
+    if pl:
+        v = pl.get("verification") or {}
+        lines.append("- planner: %s, verifier `%s` %s" % (
+            pl.get("status"), v.get("verifier"), "passed" if v.get("passed") else "FAILED"))
+    for i, st in enumerate(result.get("steps") or [], 1):
+        v = st.get("verification") or {}
+        lines.append("- step %d `%s` (%s): %s, verifier `%s` %s" % (
+            i, st.get("id"), neutralize(st.get("task") or "")[:120].replace("\n", " "), st.get("status"),
+            v.get("verifier"), "passed" if v.get("passed") else "FAILED"))
+    for rv in result.get("reviews") or []:
+        lines.append("- review %d: **%s**%s" % (
+            rv.get("round"), rv.get("verdict"),
+            (" (" + neutralize("; ".join(rv.get("reasons") or []))[:300] + ")") if rv.get("reasons") else ""))
+    return lines
+
+
+def pipeline_completed_comment(number, result, model_name):
+    answer = neutralize(_answer_text(result.get("answer")))
+    if len(answer) > MAX_COMMENT_CHARS:
+        answer = answer[:MAX_COMMENT_CHARS] + "\n\n[truncated]"
+    return "\n".join([
+        marker(number, "completed"),
+        "**Answer** (verified, mode: pipeline)", "", answer, "", "---",
+        "**Mode: pipeline** (planner, steps, reviewer)"] + _step_lines(result) + [
+        "model `%s` · model calls %s · %.1fs" % (model_name, result.get("model_calls"), result.get("seconds") or 0)])
+
+
+def pipeline_failed_comment(number, result):
+    err = neutralize(result.get("error") or "no error detail")[:2000]
+    return "\n".join([
+        marker(number, "failed"),
+        "**Could not produce a verified answer.** (mode: pipeline)", "",
+        "- failure_kind: `%s`" % result.get("failure_kind"),
+        "- failed at: `%s`" % result.get("failed_stage"),
+        "- model calls: %s, seconds: %s" % (result.get("model_calls"), result.get("seconds")),
+        "- error: %s" % err, "", "Steps taken:"] + (_step_lines(result) or ["- (none)"]) + [
+        "", "This issue stays open. Delete this comment to make the next run try again."])
+
+
 def run(env=None, api=None, client=None, out=print):
     """Returns the process exit code. `api` and `client` are injectable for tests."""
     env = dict(os.environ if env is None else env)
@@ -264,12 +330,13 @@ def run(env=None, api=None, client=None, out=print):
     api = api or GitHubAPI(cfg["token"], cfg["repo"], cfg["api_url"])
     errors = 0
     try:
-        issues = api.open_task_issues(cfg["label"])
+        issues = _list_issues(api, cfg)
     except GitHubError as e:
         out("error: cannot list issues: %s" % e)
         return 1
 
     pending = []        # (number, issue)
+    modes = {}
     for issue in issues:
         if len(pending) >= cfg["max_issues"]:
             break
@@ -298,11 +365,13 @@ def run(env=None, api=None, client=None, out=print):
             continue
         body = issue.get("body") or ""
         pending.append((number, issue, len(body) > MAX_BODY_CHARS))
+        modes[number] = issue_mode(issue, cfg)
 
     if not pending:
         out("nothing to do")
         return 1 if errors else 0
 
+    run_started = time.monotonic()
     base = tempfile.mkdtemp(prefix="orch-gh-")
     try:
         sv_cfg = {"base_dir": base, "exit_when_idle": True, "workers": 2,
@@ -321,7 +390,9 @@ def run(env=None, api=None, client=None, out=print):
             out("config error: %s" % e)
             return 2
         svc.extra_verifiers["nonempty_answer"] = _nonempty_answer
+        model_name = getattr(svc_client, "model", None) or svc_client.name
         queued = {}
+        singles = [n for n, _, _ in pending if modes[n] == "single"]
         for number, issue, too_long in pending:
             tid = "issue-%d" % number
             if too_long:
@@ -329,16 +400,31 @@ def run(env=None, api=None, client=None, out=print):
                                   "failure_kind": "invalid_input",
                                   "error": "issue body is longer than %d characters" % MAX_BODY_CHARS}
                 continue
+            if modes[number] == "pipeline":
+                queued[number] = "pipeline"
+                continue
             doc = build_prompt(issue)
             submit_task(doc, base, task_id=tid, max_attempts=cfg["max_attempts"],
                         acceptance_name="nonempty_answer")
             queued[number] = None
-        reason = svc.run()
-        out("service run finished: %s" % reason)
-        model_name = getattr(svc_client, "model", None) or svc_client.name
+        if any(v is None for v in queued.values()):
+            reason = svc.run()
+            out("service run finished: %s" % reason)
         for number, issue, _ in pending:
             result = queued[number]
-            if result is None:
+            if result == "pipeline":
+                remaining = cfg["max_run_seconds"] - (time.monotonic() - run_started)
+                if remaining < 10:
+                    out("issue #%d: not run this run, out of time (left untouched, will retry next run)" % number)
+                    continue
+                result = Pipeline(svc_client, max_steps=cfg["pipeline_max_steps"],
+                                  max_calls=cfg["pipeline_max_calls"],
+                                  max_seconds=min(cfg["pipeline_max_seconds"], remaining),
+                                  step_timeout=float(cfg["issue_timeout"]),
+                                  max_attempts=cfg["max_attempts"]).run(build_prompt(issue))
+                out("issue #%d: pipeline %s in %.1fs, %s model calls"
+                    % (number, result["status"], result["seconds"], result["model_calls"]))
+            elif result is None:
                 path = os.path.join(base, "results", "issue-%d.json" % number)
                 if not os.path.exists(path):
                     out("issue #%d: not finished this run (left untouched, will retry next run)" % number)
@@ -358,12 +444,14 @@ def _publish(api, number, result, model_name, out):
         if find_marker(api.comments(number), number):
             out("issue #%d: answered concurrently, nothing posted" % number)
             return 0
+        piped = result.get("mode") == "pipeline"
         if result.get("status") == "completed":
-            api.post_comment(number, completed_comment(number, result, model_name))
+            api.post_comment(number, (pipeline_completed_comment if piped else completed_comment)(
+                number, result, model_name))
             api.close_issue(number)
             out("issue #%d: verified answer posted, closed" % number)
         else:
-            api.post_comment(number, failed_comment(number, result))
+            api.post_comment(number, (pipeline_failed_comment if piped else failed_comment)(number, result))
             out("issue #%d: FAILED (%s), failure comment posted, left open"
                 % (number, result.get("failure_kind")))
         return 0

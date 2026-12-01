@@ -1,0 +1,264 @@
+"""Multi-agent pipeline: planner -> worker steps -> assemble -> reviewer.
+
+    result = Pipeline(client).run("Explain X and give two examples")
+
+Every role call is a task in a real Orchestrator (ThreadRunner + ModelWorker) and
+passes through the existing verification engine using the role verifiers in
+roles.py, so a role's output is only used if an independent check accepted it.
+
+Bounds (all enforced, all reported honestly):
+    max_steps      plan longer than this is rejected by the planner verifier
+    max_seconds    total wall-clock; exceeding it fails with failure_kind limit_exceeded
+    max_calls      total model calls INCLUDING retries; exceeding it likewise
+    max_attempts   attempts per role call (orchestrator retry policy)
+A failed step fails the pipeline with that step's failure kind. The reviewer may
+reject once: the LAST step is re-run with the reviewer's reasons and the result is
+reviewed again. A second rejection fails the pipeline with kind review_rejected.
+
+Assembling is deterministic, not another model call: the planner is told the last
+step produces the final answer, so the final answer is that step's output; every
+step's output and verification is kept in the result for the audit trail.
+
+run() never raises for model/step problems; it returns a dict:
+    {"status": "completed"|"failed", "mode": "pipeline", "answer": str|None,
+     "plan": [...], "steps": [...], "planner": {...}, "reviews": [...],
+     "model_calls": int, "seconds": float,
+     "failure_kind": str|None, "failed_stage": str|None, "error": str|None}
+"""
+import json
+import os
+import shutil
+import tempfile
+import threading
+import time
+
+from .agent import ModelWorker
+from .modelclient import ModelError, ModelTimeout
+from .orchestrator import Orchestrator
+from .policy import RetryPolicy
+from .roles import ROLES, PLANNER, WORKER, REVIEWER, HARD_MAX_STEPS, register_all
+from .verification import VerificationEngine
+from .workers import ThreadRunner
+
+MAX_CONTEXT_CHARS = 3000
+
+
+class LimitExceeded(Exception):
+    def __init__(self, what, detail):
+        super().__init__(detail)
+        self.what = what
+
+
+class CountingClient:
+    """Wraps a ModelClient: counts every call and enforces the call and time caps."""
+
+    def __init__(self, inner, max_calls, deadline, clock=time.monotonic):
+        self.inner = inner
+        self.name = inner.name
+        self.model = getattr(inner, "model", None)
+        self.max_calls = max_calls
+        self.deadline = deadline
+        self.clock = clock
+        self.calls = 0
+        self.cap_hit = None
+        self._lock = threading.Lock()
+
+    def generate(self, prompt, *, timeout=None):
+        with self._lock:
+            if self.calls >= self.max_calls:
+                self.cap_hit = "model_calls"
+                raise ModelError("model call cap of %d reached" % self.max_calls, kind="permanent")
+            remaining = self.deadline - self.clock()
+            if remaining <= 0:
+                self.cap_hit = "time"
+                raise ModelError("pipeline time limit reached", kind="permanent")
+            self.calls += 1
+        budget = remaining if timeout is None else min(timeout, remaining)
+        return self.inner.generate(prompt, timeout=max(0.1, budget))
+
+
+def _clip(text, n=MAX_CONTEXT_CHARS):
+    text = str(text)
+    return text if len(text) <= n else text[:n] + " ...[clipped]"
+
+
+class Pipeline:
+    def __init__(self, client, *, max_steps=5, max_seconds=300.0, max_calls=16, step_timeout=60.0,
+                 max_attempts=2, retry_base=0.5, clock=time.monotonic):
+        if not 1 <= int(max_steps) <= HARD_MAX_STEPS:
+            raise ValueError("max_steps must be between 1 and %d" % HARD_MAX_STEPS)
+        if max_seconds <= 0 or max_calls < 1 or step_timeout <= 0 or max_attempts < 1:
+            raise ValueError("limits must be positive")
+        self.client = client
+        self.max_steps = int(max_steps)
+        self.max_seconds = float(max_seconds)
+        self.max_calls = int(max_calls)
+        self.step_timeout = float(step_timeout)
+        self.max_attempts = int(max_attempts)
+        self.retry_base = float(retry_base)
+        self.clock = clock
+
+    # ------------------------------------------------------------------
+    def run(self, request):
+        started = self.clock()
+        self.deadline = started + self.max_seconds
+        self.counting = CountingClient(self.client, self.max_calls, self.deadline, self.clock)
+        self.out = {"status": "failed", "mode": "pipeline", "answer": None, "plan": [], "steps": [],
+                    "planner": None, "reviews": [], "model_calls": 0, "seconds": 0.0,
+                    "failure_kind": None, "failed_stage": None, "error": None}
+        if not isinstance(request, str) or not request.strip():
+            self._fail("request", "invalid_input", "request must be a non-empty string")
+            return self._finish(started)
+        tmp = tempfile.mkdtemp(prefix="orch-pipe-")
+        self.orch = None
+        try:
+            self._open(tmp)
+            self._execute(request)
+        except LimitExceeded as e:
+            self._fail(self.out["failed_stage"] or "pipeline", "limit_exceeded", "%s: %s" % (e.what, e))
+        finally:
+            if self.orch is not None:
+                try:
+                    self.orch.close(graceful=False)
+                except Exception:
+                    pass
+            shutil.rmtree(tmp, ignore_errors=True)
+        return self._finish(started)
+
+    def _finish(self, started):
+        self.out["model_calls"] = self.counting.calls
+        self.out["seconds"] = round(self.clock() - started, 2)
+        return self.out
+
+    def _fail(self, stage, kind, error):
+        self.out["status"] = "failed"
+        self.out["failed_stage"] = stage
+        self.out["failure_kind"] = kind
+        self.out["error"] = str(error)[:1000]
+
+    def _open(self, tmp):
+        engine = VerificationEngine(timeout=10.0)
+        register_all(engine)
+        self.orch = Orchestrator(
+            os.path.join(tmp, "state.db"), lease_seconds=max(30.0, self.step_timeout + 10.0),
+            max_inflight=1, aging_interval=0, workdir=os.path.join(tmp, "work"),
+            poll_interval=0.01, retry_policy=RetryPolicy(base=self.retry_base, factor=2.0, max_delay=5.0),
+            verification=engine)
+        self.orch.start()
+        self.orch.register_worker("agent-0", capabilities=["llm"], max_concurrency=1,
+                                  runner=ThreadRunner(ModelWorker(self.counting)))
+
+    # ------------------------------------------------------------------
+    def _call(self, task_id, role, body, extra=None):
+        """One role call through the orchestrator. Returns a dict with status completed/failed."""
+        remaining = self.deadline - self.clock()
+        if remaining <= 0:
+            raise LimitExceeded("time", "the %.0fs pipeline time limit was reached" % self.max_seconds)
+        payload = {"prompt": role.prompt(body), "role": role.name}
+        payload.update(extra or {})
+        t0 = self.clock()
+        self.orch.submit(payload, task_id=task_id, requires=["llm"],
+                         acceptance={"verifier": "callable", "name": role.verifier_name},
+                         attempt_timeout=min(self.step_timeout, remaining),
+                         max_attempts=self.max_attempts)
+        while True:
+            self.orch.tick()
+            row = self.orch.core.get(task_id)
+            if row["status"] in ("completed", "failed"):
+                break
+            if self.clock() >= self.deadline:
+                raise LimitExceeded("time", "the %.0fs pipeline time limit was reached" % self.max_seconds)
+            time.sleep(0.01)
+        res = {"task_id": task_id, "role": role.name, "attempts": row["attempts"],
+               "seconds": round(self.clock() - t0, 2)}
+        if row["status"] == "completed":
+            r = json.loads(row["result"])
+            v = r.get("verification") or {}
+            res.update(status="completed", output=(r.get("output") or {}).get("answer"),
+                       verification={"verifier": v.get("verifier"), "passed": bool(v.get("passed")),
+                                     "reasons": v.get("reasons")})
+        else:
+            meta = self.orch.store.get_task(task_id) or {}
+            kind = meta.get("last_failure_kind") or "retryable"
+            if self.counting.cap_hit:
+                raise LimitExceeded(self.counting.cap_hit, "the %s cap stopped %s"
+                                    % ("model call" if self.counting.cap_hit == "model_calls" else "time",
+                                       task_id))
+            res.update(status="failed", failure_kind=kind, error=row["error"],
+                       verification={"verifier": role.verifier_name, "passed": False,
+                                     "reasons": [row["error"]]})
+        return res
+
+    def _step_body(self, request, plan, done, step, feedback=None):
+        lines = ["ORIGINAL REQUEST:\n" + _clip(request, 6000), "", "PLAN:"]
+        lines += ["%d. [%s] %s" % (i + 1, s["id"], s["task"]) for i, s in enumerate(plan)]
+        if done:
+            lines += ["", "RESULTS SO FAR:"]
+            lines += ["[%s] %s" % (d["id"], _clip(d["output"])) for d in done]
+        lines += ["", "YOUR STEP [%s]:\n%s" % (step["id"], step["task"])]
+        if step is plan[-1]:
+            lines.append("This is the last step: write the final answer to the original request.")
+        if feedback:
+            lines += ["", "A reviewer rejected your previous attempt for these reasons. Fix them:"]
+            lines += ["- " + _clip(r, 500) for r in feedback]
+        return "\n".join(lines)
+
+    def _execute(self, request):
+        out = self.out
+        # 1. planner
+        body = "ORIGINAL REQUEST:\n%s\n\nUse at most %d steps." % (_clip(request, 6000), self.max_steps)
+        p = self._call("planner", PLANNER, body, {"max_steps": self.max_steps})
+        out["planner"] = {k: p[k] for k in ("status", "attempts", "seconds", "verification")}
+        if p["status"] != "completed":
+            return self._fail("planner", p["failure_kind"], p["error"])
+        plan = [{"id": s["id"], "task": s["task"].strip()} for s in p["output"]["steps"]]
+        out["plan"] = plan
+        # 2. steps, in order
+        done = []
+        for i, step in enumerate(plan):
+            r = self._call("step-%d" % (i + 1), WORKER, self._step_body(request, plan, done, step))
+            rec = {"id": step["id"], "task": step["task"], "status": r["status"],
+                   "attempts": r["attempts"], "seconds": r["seconds"], "verification": r["verification"]}
+            out["steps"].append(rec)
+            if r["status"] != "completed":
+                return self._fail("step:" + step["id"], r["failure_kind"], r["error"])
+            rec["output"] = r["output"]
+            done.append({"id": step["id"], "output": r["output"]})
+        # 3. assemble: the last step is the final answer
+        final = done[-1]["output"]
+        # 4. reviewer, at most one rejection retried
+        for round_no in (1, 2):
+            rv = self._call("review-%d" % round_no, REVIEWER, self._review_body(request, plan, done, final))
+            if rv["status"] != "completed":
+                return self._fail("reviewer", rv["failure_kind"], rv["error"])
+            verdict = rv["output"]
+            review = {"round": round_no, "verdict": verdict["verdict"],
+                      "reasons": [x for x in verdict.get("reasons", []) if x.strip()],
+                      "verification": rv["verification"]}
+            out["reviews"].append(review)
+            if verdict["verdict"] == "accept":
+                out["status"] = "completed"
+                out["answer"] = final
+                out["failure_kind"] = out["failed_stage"] = out["error"] = None
+                return
+            if round_no == 2:
+                return self._fail("reviewer", "review_rejected",
+                                  "reviewer rejected the result twice: " + "; ".join(review["reasons"]))
+            last = plan[-1]
+            r = self._call("step-%d-retry" % len(plan), WORKER,
+                           self._step_body(request, plan, done[:-1], last, feedback=review["reasons"]))
+            rec = {"id": last["id"] + " (retry after review)", "task": last["task"],
+                   "status": r["status"], "attempts": r["attempts"], "seconds": r["seconds"],
+                   "verification": r["verification"]}
+            out["steps"].append(rec)
+            if r["status"] != "completed":
+                return self._fail("step:" + last["id"] + ":retry", r["failure_kind"], r["error"])
+            rec["output"] = r["output"]
+            done[-1] = {"id": last["id"], "output": r["output"]}
+            final = r["output"]
+
+    def _review_body(self, request, plan, done, final):
+        lines = ["ORIGINAL REQUEST:\n" + _clip(request, 6000), "", "STEPS TAKEN:"]
+        lines += ["%d. [%s] %s" % (i + 1, s["id"], s["task"]) for i, s in enumerate(plan)]
+        lines += ["", "FINAL ANSWER:\n" + _clip(final, 12000)]
+        return "\n".join(lines)
