@@ -1,0 +1,149 @@
+"""Model-backed worker: payload in, one model call, a structured result out.
+
+This is the bridge between the orchestrator and the model client layer. The
+worker is deliberately dumb:
+
+1. read the prompt from the task payload,
+2. call the injected ModelClient,
+3. parse the reply against a strict contract,
+4. return a structured result that the existing verification module can check.
+
+All failure honesty lives in the classification: a bad payload is
+``invalid_input``, a model failure keeps the client's own kind, and a reply
+that violates the contract is ``malformed_output``. The worker never converts
+a failure into a success, and it never decides whether the answer is *right* -
+that is the verifier's job, which runs outside the worker.
+
+Payload contract:
+    {"prompt": "<instructions for the model>", ...anything else...}
+
+Model reply contract (what the model is asked to produce):
+    a JSON object with an "answer" key, e.g. {"answer": "4"}
+    Markdown code fences around the JSON are tolerated and stripped.
+
+Result contract (what the orchestrator receives on success):
+    {"answer": ..., "model": "<client name>", "prompt_chars": int,
+     "output_chars": int, "confidence": ... (only when the model supplied one)}
+
+Ready-made acceptance criteria for callers:
+    acceptance=agent.RESULT_ACCEPTANCE
+which is a schema verification requiring exactly the keys above.
+
+Process mode: ``python -m orchestrator.agent <spec.json>`` runs the same worker
+under the workerlib spec/result protocol, building a GeminiModelClient from the
+environment. With no GEMINI_API_KEY the attempt fails cleanly and permanently,
+never with a traceback-as-crash.
+"""
+import json
+import time
+
+from . import workerlib
+from .modelclient import (GeminiModelClient, MalformedModelOutput, ModelError)
+
+RESULT_ACCEPTANCE = {"verifier": "schema",
+                     "required": ["answer", "model"],
+                     "types": {"model": "str", "prompt_chars": "int",
+                               "output_chars": "int"}}
+
+_FENCE = "```"
+
+
+def _strip_fence(text):
+    """Remove one surrounding markdown code fence, if present."""
+    t = text.strip()
+    if not t.startswith(_FENCE):
+        return t
+    first_nl = t.find("\n")
+    if first_nl == -1:
+        return t
+    body = t[first_nl + 1:]
+    end = body.rfind(_FENCE)
+    if end == -1:
+        return t
+    return body[:end].strip()
+
+
+def parse_model_output(text):
+    """Interpret the model's reply. Raises MalformedModelOutput on any violation.
+
+    The reply must be a JSON object carrying an "answer" key; the answer's value
+    may be any JSON value. A top-level array, scalar, or object without
+    "answer" is malformed, not a guess-worthy success.
+    """
+    if not isinstance(text, str) or not text.strip():
+        raise MalformedModelOutput("model returned no text")
+    cleaned = _strip_fence(text)
+    try:
+        data = json.loads(cleaned)
+    except ValueError as e:
+        raise MalformedModelOutput(
+            "model reply is not JSON: %s (reply starts %r)" % (e, cleaned[:80]))
+    if not isinstance(data, dict):
+        raise MalformedModelOutput(
+            "model reply is a JSON %s, expected an object with an 'answer' key"
+            % type(data).__name__)
+    if "answer" not in data:
+        raise MalformedModelOutput(
+            "model reply has no 'answer' key (keys: %s)" % sorted(data)[:8])
+    return data
+
+
+class ModelWorker:
+    """A worker the orchestrator can run. Construct with any ModelClient."""
+
+    def __init__(self, client, *, prompt_key="prompt"):
+        if not isinstance(getattr(client, "name", None), str) or not callable(
+                getattr(client, "generate", None)):
+            raise TypeError("ModelWorker needs a ModelClient-like object")
+        self.client = client
+        self.prompt_key = prompt_key
+
+    def run(self, payload, *, timeout=None, progress=None):
+        """Core logic, transport-independent. Returns the structured result."""
+        if not isinstance(payload, dict):
+            raise ModelError("task payload must be an object with a %r key"
+                             % self.prompt_key, kind="invalid_input")
+        prompt = payload.get(self.prompt_key)
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ModelError("task payload needs a non-empty %r string"
+                             % self.prompt_key, kind="invalid_input")
+        if progress is not None:
+            progress("calling model %s" % self.client.name)
+        text = self.client.generate(prompt, timeout=timeout)
+        data = parse_model_output(text)
+        result = {
+            "answer": data["answer"],
+            "model": self.client.name,
+            "prompt_chars": len(prompt),
+            "output_chars": len(text),
+        }
+        if "confidence" in data:
+            result["confidence"] = data["confidence"]
+        return result
+
+    def __call__(self, task):
+        """ThreadRunner adapter: `task` is a workers.WorkerTask."""
+        return self.run(task.payload, timeout=task.remaining(), progress=task.progress)
+
+    def process_fn(self, payload, spec):
+        """workerlib adapter for ProcessRunner (spec/result file protocol)."""
+        timeout = None
+        deadline = spec.get("deadline")
+        if isinstance(deadline, (int, float)):
+            timeout = max(0.1, deadline - time.time())
+        return self.run(payload, timeout=timeout)
+
+
+def agent_main(argv=None):
+    """ProcessRunner entry point: build the real client from the environment.
+
+    With no API key in the environment, the attempt fails cleanly with a
+    permanent ModelAuthError in the result file - the orchestrator records an
+    honest permanent failure instead of a crash.
+    """
+    worker = ModelWorker(GeminiModelClient())
+    return workerlib.main(worker.process_fn, argv)
+
+
+if __name__ == "__main__":
+    raise SystemExit(agent_main())

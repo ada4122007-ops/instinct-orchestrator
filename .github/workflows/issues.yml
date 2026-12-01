@@ -1,0 +1,38 @@
+name: answer-issues
+on:
+  issues:
+    types: [opened, labeled]
+  schedule:
+    - cron: "0 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+  issues: write
+concurrency:
+  group: answer-issues
+  cancel-in-progress: false
+jobs:
+  answer:
+    if: github.event_name != 'issues' || contains(github.event.issue.labels.*.name, 'task')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Python and secrets
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          python3 --version
+          if [ -z "$GEMINI_API_KEY" ]; then
+            echo "::error::Repository secret GEMINI_API_KEY is missing or empty. Add it under Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+      - name: Answer open task issues
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TASK_LABEL: task
+          MAX_ISSUES_PER_RUN: "5"
+          ISSUE_TIMEOUT: "120"
+          MAX_RUN_SECONDS: "600"
+        run: python3 -m orchestrator.github_runner

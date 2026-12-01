@@ -1,0 +1,320 @@
+"""Independent verification layer.
+
+A worker's claim of success is not evidence of success. Every successful execution
+goes through a verifier that runs *outside* the worker:
+
+* ``accept``    - the default: a result must be present and JSON-serialisable.
+* ``schema``    - structural acceptance criteria (required keys and value types).
+* ``callable``  - an operator-registered Python function (trusted code, not the worker).
+* ``command``   - a separate OS process; exit status 0 means pass. This is the
+                  strongest option and the one to use when a task's correctness can
+                  be recomputed from its payload.
+
+Verifiers receive the worker's result as *untrusted input* and are expected to
+recompute or re-derive the property they check. Worker-supplied "evidence" is
+recorded for the audit trail but never treated as proof.
+
+A verifier must not raise; the engine converts any exception or timeout into a
+failed verification with a reason, so a broken verifier can never turn into a
+false success.
+"""
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+
+from . import models
+
+_TAIL = 4000
+
+
+def _tail(text, n=_TAIL):
+    if not isinstance(text, str):
+        text = str(text)
+    return text if len(text) <= n else "..." + text[-n:]
+
+
+class VerificationContext:
+    __slots__ = ("spec", "payload", "result", "evidence", "workdir", "attempt",
+                 "worker_id", "task_id", "assignment_id", "clock", "timeout", "digest",
+                 "cancel")
+
+    def __init__(self, spec, payload, result, evidence=None, workdir=None, attempt=1,
+                 worker_id=None, task_id=None, assignment_id=None, clock=time.time,
+                 timeout=10.0, digest=None):
+        self.spec = spec
+        self.payload = payload
+        self.result = result
+        self.evidence = evidence or {}
+        self.workdir = workdir
+        self.attempt = attempt
+        self.worker_id = worker_id
+        self.task_id = task_id
+        self.assignment_id = assignment_id
+        self.clock = clock
+        self.timeout = timeout
+        self.digest = digest
+        self.cancel = None  # set by the engine: an Event that fires when the
+                            # engine stops waiting, so a cooperative verifier can bail
+
+
+class Verifier:
+    name = "base"
+    # A stoppable verifier can be interrupted when it overruns (e.g. a separate
+    # process that can be killed), so the engine runs it inline instead of in a
+    # helper thread that could linger after the timeout.
+    stoppable = False
+
+    def verify(self, ctx):
+        raise NotImplementedError
+
+
+class AcceptVerifier(Verifier):
+    name = "accept"
+
+    def verify(self, ctx):
+        if ctx.result is None:
+            return models.VerificationResult(False, ["no result produced"], verifier=self.name)
+        try:
+            json.dumps(ctx.result, sort_keys=True, allow_nan=False)
+        except (TypeError, ValueError) as e:
+            # A result that cannot be stored or serialised as JSON must never be
+            # accepted: the completion record and the audit trail could not hold it.
+            return models.VerificationResult(
+                False, ["result is not JSON-serialisable: %s" % (e,)], verifier=self.name)
+        return models.VerificationResult(True, ["result present"], verifier=self.name)
+
+
+class SchemaVerifier(Verifier):
+    """acceptance = {"verifier": "schema", "required": ["sum"], "types": {"sum": "number"}}"""
+
+    name = "schema"
+    _TYPES = {
+        "number": (int, float), "int": (int,), "str": (str,), "bool": (bool,),
+        "list": (list,), "dict": (dict,), "null": (type(None),),
+    }
+
+    def __init__(self, required=(), types=None):
+        self.required = list(required)
+        self.types = dict(types or {})
+
+    def verify(self, ctx):
+        reasons = []
+        r = ctx.result
+        if not isinstance(r, dict):
+            return models.VerificationResult(
+                False, ["result is %s, expected an object" % type(r).__name__], verifier=self.name)
+        for key in self.required:
+            if key not in r:
+                reasons.append("missing required key %r" % (key,))
+        for key, tname in self.types.items():
+            if key not in r:
+                continue
+            allowed = self._TYPES.get(tname)
+            if allowed is None:
+                reasons.append("unknown expected type %r for %r" % (tname, key))
+                continue
+            v = r[key]
+            if isinstance(v, bool) and tname in ("number", "int"):
+                reasons.append("%r is bool, expected %s" % (key, tname))
+                continue
+            if not isinstance(v, allowed):
+                reasons.append("%r is %s, expected %s" % (key, type(v).__name__, tname))
+        return models.VerificationResult(not reasons, reasons or ["schema satisfied"],
+                                         verifier=self.name)
+
+
+class CallableVerifier(Verifier):
+    """Wraps an operator-supplied function: fn(ctx) -> bool | (bool, [reasons]) | VerificationResult."""
+
+    name = "callable"
+
+    def __init__(self, fn, name="callable"):
+        if not callable(fn):
+            raise TypeError("verifier function must be callable")
+        self.fn = fn
+        self.name = name
+
+    def verify(self, ctx):
+        out = self.fn(ctx)
+        if isinstance(out, models.VerificationResult):
+            out.verifier = out.verifier or self.name
+            return out
+        if isinstance(out, tuple) and len(out) == 2:
+            return models.VerificationResult(bool(out[0]), list(out[1]), verifier=self.name)
+        return models.VerificationResult(bool(out), [] if out else ["verifier returned false"],
+                                         verifier=self.name)
+
+
+class CommandVerifier(Verifier):
+    """Runs an independent program. Exit code 0 = pass.
+
+    argv is appended with the path of a JSON input file:
+        {"task_id","attempt","worker_id","payload","result","digest"}
+    The program's own output (stdout/stderr tail, exit code) becomes evidence.
+    """
+
+    name = "command"
+    stoppable = True  # a timed-out subprocess is killed, nothing lingers
+
+    def __init__(self, argv, timeout=30.0, cwd=None, env=None):
+        if not argv or isinstance(argv, str):
+            raise ValueError("argv must be a non-empty list")
+        self.argv = [str(a) for a in argv]
+        self.timeout = float(timeout)
+        self.cwd = cwd
+        self.env = env
+
+    def verify(self, ctx):
+        d = ctx.workdir or tempfile.mkdtemp(prefix="orch-verify-")
+        inp = os.path.join(d, "verify-input-%s.json" % (ctx.attempt,))
+        with open(inp, "w") as f:
+            json.dump({"task_id": ctx.task_id, "attempt": ctx.attempt,
+                       "worker_id": ctx.worker_id, "payload": ctx.payload,
+                       "result": ctx.result, "digest": ctx.digest}, f, sort_keys=True, default=str)
+        env = dict(os.environ if self.env is None else self.env)
+        env["ORCH_VERIFY_INPUT"] = inp
+        started = time.time()
+        try:
+            p = subprocess.run(self.argv + [inp], cwd=self.cwd or d, env=env,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               timeout=self.timeout)
+        except subprocess.TimeoutExpired as e:
+            return models.VerificationResult(
+                False, ["verification command timed out after %ss" % self.timeout],
+                evidence={"timeout": self.timeout, "argv": self.argv,
+                          "stdout": _tail((e.stdout or b"").decode("utf-8", "replace") if isinstance(e.stdout, bytes) else e.stdout),
+                          "stderr": _tail((e.stderr or b"").decode("utf-8", "replace") if isinstance(e.stderr, bytes) else e.stderr)},
+                verifier=self.name)
+        except OSError as e:
+            return models.VerificationResult(
+                False, ["verification command could not run: %r" % (e,)],
+                evidence={"argv": self.argv}, verifier=self.name)
+        out = p.stdout.decode("utf-8", "replace")
+        err = p.stderr.decode("utf-8", "replace")
+        ev = {"argv": self.argv, "exit_code": p.returncode, "stdout": _tail(out),
+              "stderr": _tail(err), "duration": round(time.time() - started, 4)}
+        if p.returncode == 0:
+            return models.VerificationResult(True, ["verification command passed"], ev, self.name)
+        return models.VerificationResult(
+            False, ["verification command exited %d" % p.returncode], ev, self.name)
+
+
+class VerificationEngine:
+    def __init__(self, default="accept", timeout=30.0, max_lingering=16):
+        self.timeout = float(timeout)
+        self.max_lingering = int(max_lingering)
+        self._verifiers = {}
+        self._lingering = set()  # verifier threads that outlived their timeout
+        self.register(AcceptVerifier())
+        self.default = default
+        if default not in self._verifiers:
+            raise ValueError("unknown default verifier %r" % (default,))
+
+    def register(self, verifier):
+        self._verifiers[verifier.name] = verifier
+        return verifier
+
+    def register_callable(self, name, fn):
+        return self.register(CallableVerifier(fn, name=name))
+
+    def get(self, name):
+        v = self._verifiers.get(name)
+        if v is None:
+            raise ValueError("unknown verifier %r (registered: %s)"
+                             % (name, sorted(self._verifiers)))
+        return v
+
+    def verifier_for(self, spec):
+        acc = spec.acceptance
+        if acc is None:
+            return self.get(self.default)
+        if not isinstance(acc, dict):
+            raise ValueError("acceptance must be a dict")
+        if "verifier" in acc:
+            name = acc["verifier"]
+            if name == "schema":
+                return SchemaVerifier(acc.get("required", ()), acc.get("types"))
+            if name == "command":
+                return CommandVerifier(acc.get("argv", ()), acc.get("timeout", self.timeout),
+                                       acc.get("cwd"))
+            if name == "callable":
+                return self.get(acc.get("name"))
+            return self.get(name)
+        if "name" in acc and "required" not in acc and "types" not in acc:
+            return self.get(acc["name"])
+        return SchemaVerifier(acc.get("required", ()), acc.get("types"))
+
+    def verify(self, ctx):
+        """Never raises: any verifier failure becomes a failed verification.
+
+        Stoppable verifiers (command) run inline: their own timeout kills the
+        child process, so nothing keeps running in the background. Untrusted
+        in-process verifiers run in a helper thread with a timeout; a thread
+        that ignores its timeout cannot be killed in Python, so the engine
+        bounds their accumulation: once max_lingering timed-out threads are
+        still alive, new verifications are refused instead of spawning more.
+        """
+        started = time.time()
+        try:
+            verifier = self.verifier_for(ctx.spec)
+        except Exception as e:
+            return models.VerificationResult(False, ["verifier unavailable: %r" % (e,)],
+                                             {"error": repr(e)}, verifier="none")
+        vname = getattr(verifier, "name", "?")
+        if getattr(verifier, "stoppable", False):
+            try:
+                res = verifier.verify(ctx)
+            except BaseException as e:  # a broken verifier must not fake success
+                return models.VerificationResult(
+                    False, ["verifier raised %r" % (e,)], {"error": repr(e)}, verifier=vname)
+            return self._finish(res, started, vname)
+
+        self._lingering = {t for t in self._lingering if t.is_alive()}
+        if len(self._lingering) >= self.max_lingering:
+            return models.VerificationResult(
+                False, ["verification refused: %d verifier threads still running past "
+                        "their timeout" % len(self._lingering)],
+                {"lingering": len(self._lingering), "max_lingering": self.max_lingering},
+                verifier=vname)
+        box = {}
+        cancel = threading.Event()
+        ctx.cancel = cancel
+
+        def run():
+            try:
+                box["result"] = verifier.verify(ctx)
+            except BaseException as e:  # a broken verifier must not fake success
+                box["error"] = e
+
+        t = threading.Thread(target=run, name="verify-%s" % ctx.task_id, daemon=True)
+        t.start()
+        t.join(self.timeout)
+        if t.is_alive():
+            cancel.set()  # cooperative verifiers can notice and stop
+            self._lingering.add(t)
+            return models.VerificationResult(
+                False, ["verifier timed out after %ss" % self.timeout],
+                {"timeout": self.timeout, "verifier": vname},
+                verifier=vname)
+        if "error" in box:
+            return models.VerificationResult(
+                False, ["verifier raised %r" % (box["error"],)],
+                {"error": repr(box["error"])}, verifier=vname)
+        return self._finish(box.get("result"), started, vname)
+
+    def _finish(self, res, started, vname):
+        if not isinstance(res, models.VerificationResult):
+            return models.VerificationResult(
+                False, ["verifier returned %r" % (res,)], {}, verifier=vname)
+        res.evidence = dict(res.evidence or {})
+        res.evidence.setdefault("duration", round(time.time() - started, 4))
+        return res
+
+
+def scratch_dir(prefix="orch-verify-"):
+    d = tempfile.mkdtemp(prefix=prefix)
+    return d

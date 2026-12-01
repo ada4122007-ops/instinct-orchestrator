@@ -1,0 +1,398 @@
+"""Long-running service: inbox directory -> orchestrator -> ModelWorkers -> results.
+
+    python -m orchestrator.service config.json
+
+Config (JSON; every key optional except paths default under ``base_dir``):
+    base_dir            directory holding db/, inbox/, results/, work/ (default ".")
+    model               "auto" (Gemini iff GEMINI_API_KEY is set, else mock),
+                        "mock" or "gemini"
+    workers             number of ModelWorker instances (default 2)
+    max_queue           backpressure: stop ingesting while queued+running >= this (default 50)
+    max_tasks_per_run   hard cap on tasks accepted by one run (default 1000)
+    attempt_timeout     seconds per attempt (default 60)
+    max_attempts        default attempts per task (default 3)
+    lease_seconds, ownership_ttl, poll_interval
+    shutdown_grace      seconds SIGTERM waits for in-flight work before re-queueing (default 10)
+    exit_when_idle      exit once the inbox is empty and nothing is pending (default false)
+    max_run_seconds     wall-clock limit for one run: after it the service stops intake, drains and
+                        exits with reason time_limit (unfinished work is re-queued). Default none.
+    gemini_model        Gemini model name (default gemini-3.1-flash-lite; env GEMINI_MODEL also works)
+    mock_delay          seconds the mock client sleeps per call (testing; default 0)
+    mock_reply          reply used by the mock client (default: echoes prompt as answer)
+
+Queue protocol: drop ``<name>.json`` into inbox/ containing
+    {"prompt": "...", "id": "optional-id", "max_attempts": n, "expected_answer": x}
+The file is moved to inbox/accepted/ (or inbox/rejected/ if invalid) only AFTER the
+task is durably submitted. Submission is idempotent by id, so a crash between submit
+and move cannot duplicate or lose work. When a task reaches a terminal state the
+service writes results/<id>.json: status "completed" (verified) or "failed" (with
+failure kind and error). A failure is never written as completed.
+
+State lives in the SQLite DB; a restart reopens it and the orchestrator's own
+recovery re-queues work that was in flight.
+"""
+import json
+import os
+import re
+import signal
+import sys
+import threading
+import time
+
+from .agent import ModelWorker, RESULT_ACCEPTANCE
+from .modelclient import GeminiModelClient, MockModelClient, DEFAULT_KEY_ENV
+from .orchestrator import Orchestrator, OwnershipError
+from .policy import RetryPolicy
+from .verification import VerificationEngine
+from .workers import ThreadRunner
+
+DEFAULTS = {
+    "base_dir": ".", "model": "auto", "workers": 2, "max_queue": 50,
+    "max_tasks_per_run": 1000, "attempt_timeout": 60.0, "max_attempts": 3,
+    "lease_seconds": 30.0, "ownership_ttl": None, "poll_interval": 0.05,
+    "shutdown_grace": 10.0, "exit_when_idle": False, "mock_reply": None,
+    "mock_delay": 0.0, "gemini_model": None, "max_run_seconds": None,
+}
+_ID_OK = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+
+
+MAX_CONSECUTIVE_ERRORS = 20
+
+
+class ConfigError(ValueError):
+    pass
+
+
+def load_config(path_or_dict):
+    if isinstance(path_or_dict, dict):
+        raw = dict(path_or_dict)
+    else:
+        try:
+            with open(path_or_dict) as f:
+                raw = json.load(f)
+        except (OSError, ValueError) as e:
+            raise ConfigError("cannot read config %s: %s" % (path_or_dict, e))
+    if not isinstance(raw, dict):
+        raise ConfigError("config must be a JSON object")
+    unknown = sorted(set(raw) - set(DEFAULTS))
+    if unknown:
+        raise ConfigError("unknown config keys: %s" % unknown)
+    cfg = dict(DEFAULTS)
+    cfg.update(raw)
+    if cfg["model"] not in ("auto", "mock", "gemini"):
+        raise ConfigError("model must be auto, mock or gemini")
+    for k in ("workers", "max_queue", "max_tasks_per_run", "max_attempts"):
+        if isinstance(cfg[k], bool) or not isinstance(cfg[k], int) or cfg[k] < 1:
+            raise ConfigError("%s must be an int >= 1" % k)
+    if cfg["max_run_seconds"] is not None and (
+            isinstance(cfg["max_run_seconds"], bool) or not isinstance(cfg["max_run_seconds"], (int, float))
+            or cfg["max_run_seconds"] <= 0):
+        raise ConfigError("max_run_seconds must be a number > 0 or null")
+    for k in ("attempt_timeout", "lease_seconds", "poll_interval", "shutdown_grace"):
+        if isinstance(cfg[k], bool) or not isinstance(cfg[k], (int, float)) or cfg[k] <= 0:
+            raise ConfigError("%s must be a number > 0" % k)
+    base = os.path.abspath(cfg["base_dir"])
+    cfg["base_dir"] = base
+    cfg["db_path"] = os.path.join(base, "db", "state.db")
+    cfg["inbox"] = os.path.join(base, "inbox")
+    cfg["results"] = os.path.join(base, "results")
+    cfg["workdir"] = os.path.join(base, "work")
+    return cfg
+
+
+def build_client(cfg, environ=None):
+    environ = os.environ if environ is None else environ
+    has_key = bool((environ.get(DEFAULT_KEY_ENV) or "").strip())
+    mode = cfg["model"]
+    if mode == "gemini" or (mode == "auto" and has_key):
+        model = cfg.get("gemini_model") or (environ.get("GEMINI_MODEL") or "").strip()
+        return GeminiModelClient(model=model) if model else GeminiModelClient()
+    reply = cfg.get("mock_reply")
+    if reply is None:
+        base = lambda prompt: json.dumps({"answer": prompt})  # noqa: E731
+    else:
+        base = lambda prompt: reply  # noqa: E731
+    delay = float(cfg.get("mock_delay") or 0)
+
+    def default(prompt):
+        if delay:
+            time.sleep(delay)
+        return base(prompt)
+    return MockModelClient(default=default)
+
+
+def _atomic_json(path, obj):
+    tmp = "%s.tmp-%d" % (path, os.getpid())
+    with open(tmp, "w") as f:
+        json.dump(obj, f, sort_keys=True, default=str)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+class Service:
+    def __init__(self, config, client=None):
+        self.cfg = load_config(config)
+        for d in (os.path.dirname(self.cfg["db_path"]), self.cfg["inbox"],
+                  os.path.join(self.cfg["inbox"], "accepted"),
+                  os.path.join(self.cfg["inbox"], "rejected"),
+                  self.cfg["results"], self.cfg["workdir"]):
+            os.makedirs(d, exist_ok=True)
+        self.client = client or build_client(self.cfg)
+        self.stop_event = threading.Event()
+        self.extra_verifiers = {}
+        self.accepted_this_run = 0
+        self.exit_reason = None
+        self.orch = None
+        self.started_at = time.time()
+        self.last_error = None
+        self.error_count = 0
+        self._consecutive_errors = 0
+        self._status_written = 0.0
+        self.status_path = os.path.join(self.cfg["base_dir"], "status.json")
+
+    # -- lifecycle ------------------------------------------------------
+    def _open(self):
+        """Open the orchestrator. After a hard crash the dead owner's lease must
+        expire first, so wait (bounded by the ownership TTL) instead of dying."""
+        c = self.cfg
+        ttl = c["ownership_ttl"] if c["ownership_ttl"] else max(30.0, 3.0 * c["lease_seconds"])
+        end = time.monotonic() + ttl + 5.0
+        while True:
+            try:
+                self._open_once()
+                return
+            except OwnershipError:
+                try:
+                    self.orch.close(graceful=False)
+                except Exception:
+                    pass
+                if self.stop_event.is_set() or time.monotonic() >= end:
+                    raise
+                time.sleep(0.2)
+
+    def _open_once(self):
+        c = self.cfg
+        self.orch = Orchestrator(
+            c["db_path"], lease_seconds=c["lease_seconds"], max_inflight=c["workers"],
+            aging_interval=0, workdir=c["workdir"], poll_interval=c["poll_interval"],
+            ownership_ttl=c["ownership_ttl"],
+            default_attempt_timeout=c["attempt_timeout"],
+            retry_policy=RetryPolicy(base=1.0, factor=2.0, max_delay=30.0),
+            verification=VerificationEngine(timeout=30.0))
+        self.orch.start()
+        worker = ModelWorker(self.client)
+        for i in range(c["workers"]):
+            self.orch.register_worker("agent-%d" % i, capabilities=["llm"], max_concurrency=1,
+                                      runner=ThreadRunner(worker))
+
+    def request_stop(self, *_):
+        self.stop_event.set()
+
+    def install_signal_handlers(self):
+        signal.signal(signal.SIGTERM, self.request_stop)
+        signal.signal(signal.SIGINT, self.request_stop)
+
+    # -- queue ----------------------------------------------------------
+    def _load_depth(self):
+        c = self.orch.core.counts()
+        return int(c.get("queued", 0)) + int(c.get("running", 0))
+
+    def _reject(self, path, reason):
+        dst = os.path.join(self.cfg["inbox"], "rejected", os.path.basename(path))
+        _atomic_json(dst + ".reason", {"reason": reason})
+        os.replace(path, dst)
+
+    def ingest(self):
+        """Move valid inbox files into the durable queue, honouring backpressure
+        and the per-run cap. Returns number accepted."""
+        n = 0
+        names = sorted(x for x in os.listdir(self.cfg["inbox"])
+                       if x.endswith(".json") and os.path.isfile(os.path.join(self.cfg["inbox"], x)))
+        for name in names:
+            if self.stop_event.is_set():
+                break
+            if self.accepted_this_run >= self.cfg["max_tasks_per_run"]:
+                break
+            if self._load_depth() >= self.cfg["max_queue"]:
+                break  # backpressure: leave the rest on disk
+            path = os.path.join(self.cfg["inbox"], name)
+            try:
+                with open(path) as f:
+                    doc = json.load(f)
+                if not isinstance(doc, dict):
+                    raise ValueError("task file must be a JSON object")
+                prompt = doc.get("prompt")
+                if not isinstance(prompt, str) or not prompt.strip():
+                    raise ValueError("task needs a non-empty 'prompt'")
+                tid = str(doc.get("id") or name[:-5])
+                if not _ID_OK.match(tid):
+                    raise ValueError("bad task id %r" % tid)
+                payload = {"prompt": prompt}
+                acceptance = RESULT_ACCEPTANCE
+                if "expected_answer" in doc:
+                    payload["expected_answer"] = doc["expected_answer"]
+                    acceptance = {"verifier": "callable", "name": "expected_answer"}
+                elif doc.get("acceptance_name"):
+                    acceptance = {"verifier": "callable", "name": str(doc["acceptance_name"])}
+                attempts = int(doc.get("max_attempts") or self.cfg["max_attempts"])
+            except (OSError, ValueError, TypeError) as e:
+                try:
+                    self._reject(path, str(e))
+                except OSError:
+                    pass
+                continue
+            existed = self._exists(tid)
+            if not existed:
+                self.orch.submit(payload, requires=["llm"], acceptance=acceptance,
+                                 attempt_timeout=self.cfg["attempt_timeout"],
+                                 max_attempts=attempts, idem_key="inbox:" + tid, task_id=tid)
+                self.accepted_this_run += 1
+                n += 1
+            os.replace(path, os.path.join(self.cfg["inbox"], "accepted", name))
+        return n
+
+    def _exists(self, tid):
+        try:
+            self.orch.core.get(tid)
+            return True
+        except Exception:
+            return False
+
+    # -- results ----------------------------------------------------------
+    def export_results(self):
+        for meta in self.orch.store.all_tasks():
+            tid = meta["task_id"]
+            out = os.path.join(self.cfg["results"], tid + ".json")
+            if os.path.exists(out):
+                continue
+            row = self.orch.core.get(tid)
+            if row["status"] not in ("completed", "failed"):
+                continue
+            doc = {"id": tid, "status": row["status"], "attempts": row["attempts"]}
+            if row["status"] == "completed":
+                r = json.loads(row["result"]) if row["result"] else {}
+                doc["output"] = r.get("output")
+                doc["verification"] = r.get("verification")
+            else:
+                doc["failure_kind"] = meta.get("last_failure_kind")
+                doc["error"] = row.get("error") if hasattr(row, "get") else None
+            _atomic_json(out, doc)
+
+    # -- health file ------------------------------------------------------
+    def write_status(self, state="running", force=False):
+        """Heartbeat for orchestrator.status: pid, liveness time, last error."""
+        now = time.time()
+        if not force and now - self._status_written < 1.0:
+            return
+        self._status_written = now
+        try:
+            _atomic_json(self.status_path, {
+                "pid": os.getpid(), "state": state, "started_at": self.started_at,
+                "updated_at": now, "model": self.client.name,
+                "workers": self.cfg["workers"], "accepted_this_run": self.accepted_this_run,
+                "max_tasks_per_run": self.cfg["max_tasks_per_run"],
+                "last_error": self.last_error, "error_count": self.error_count})
+        except OSError:
+            pass
+
+    def _note_error(self, e):
+        self.error_count += 1
+        self._consecutive_errors += 1
+        self.last_error = {"at": time.time(), "type": type(e).__name__, "message": str(e)[:500]}
+
+    # -- main loop --------------------------------------------------------
+    def _inbox_pending(self):
+        return any(x.endswith(".json") for x in os.listdir(self.cfg["inbox"])
+                   if os.path.isfile(os.path.join(self.cfg["inbox"], x)))
+
+    def run(self):
+        self._open()
+        self.orch.verifier.register_callable("expected_answer", _expected_answer)
+        for name, fn in self.extra_verifiers.items():
+            self.orch.verifier.register_callable(name, fn)
+        t0 = time.monotonic()
+        self.write_status(force=True)
+        try:
+            while not self.stop_event.is_set():
+                limit = self.cfg["max_run_seconds"]
+                if limit and time.monotonic() - t0 > limit:
+                    self.exit_reason = "time_limit"
+                    break
+                try:
+                    self.ingest()
+                    self.orch.tick()
+                    self.export_results()
+                    self._consecutive_errors = 0
+                except OwnershipError:
+                    raise  # another orchestrator owns the DB: die, supervisor decides
+                except Exception as e:  # noqa: BLE001 - a bad pass must not kill the service
+                    self._note_error(e)
+                    self.write_status(force=True)
+                    if self._consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
+                        self.exit_reason = "too_many_errors"
+                        break
+                    time.sleep(min(5.0, 0.1 * self._consecutive_errors))
+                    continue
+                self.write_status()
+                cap = self.accepted_this_run >= self.cfg["max_tasks_per_run"]
+                busy = self.orch.pending() and self.orch.progress_possible()
+                if cap and not busy:
+                    self.exit_reason = "task_cap_reached"
+                    break
+                if self.cfg["exit_when_idle"] and not busy and not self._inbox_pending():
+                    self.exit_reason = "idle"
+                    break
+                time.sleep(self.cfg["poll_interval"])
+            if self.exit_reason in (None, "time_limit"):
+                self.exit_reason = self.exit_reason or "signal"
+                self._drain()
+        finally:
+            self.export_results_safe()
+            self.orch.close(graceful=True)  # in-flight leftovers: failed-with-retry => re-queued
+            self.write_status(state="stopped", force=True)
+        return self.exit_reason
+
+    def _drain(self):
+        self.write_status(state="draining", force=True)
+        """After a stop request: no new intake; let in-flight attempts finish."""
+        end = time.monotonic() + self.cfg["shutdown_grace"]
+        while time.monotonic() < end:
+            if not self.orch.store.live_assignments():
+                break
+            self.orch.tick(dispatch=False)
+            time.sleep(self.cfg["poll_interval"])
+
+    def export_results_safe(self):
+        try:
+            self.export_results()
+        except Exception:
+            pass
+
+
+def _expected_answer(ctx):
+    got = ctx.result.get("answer") if isinstance(ctx.result, dict) else None
+    exp = ctx.payload.get("expected_answer")
+    ok = got == exp
+    return ok, [] if ok else ["answer %r != expected %r" % (got, exp)]
+
+
+def main(argv=None):
+    argv = sys.argv if argv is None else argv
+    if len(argv) < 2:
+        print("usage: python -m orchestrator.service config.json", file=sys.stderr)
+        return 2
+    try:
+        svc = Service(argv[1])
+    except ConfigError as e:
+        print("config error: %s" % e, file=sys.stderr)
+        return 2
+    svc.install_signal_handlers()
+    print("service starting: model=%s" % svc.client.name, flush=True)
+    reason = svc.run()
+    print("service stopped: %s" % reason, flush=True)
+    return 1 if reason == "too_many_errors" else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
