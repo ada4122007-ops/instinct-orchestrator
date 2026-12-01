@@ -26,11 +26,17 @@ Two implementations ship here:
 import json
 import os
 import socket
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
 DEFAULT_MODEL = "gemini-3.1-flash-lite"
+# Names that answered a trivial prompt on the free key on 2026-12-01 (see PROBE in the stage 7
+# report). Order: the proven default first, then other capacity pools.
+DEFAULT_MODEL_CHAIN = ("gemini-3.1-flash-lite", "gemini-3.5-flash-lite",
+                       "gemini-3.1-flash-lite-preview", "gemini-3-flash-preview")
 DEFAULT_KEY_ENV = "GEMINI_API_KEY"
 DEFAULT_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 DEFAULT_TIMEOUT = 30.0
@@ -57,6 +63,8 @@ class ModelAuthError(ModelError):
 
 class ModelAPIError(ModelError):
     """The provider returned an error status or could not be reached."""
+
+    status = None
 
 
 class ModelTimeout(ModelError, TimeoutError):
@@ -205,10 +213,13 @@ class GeminiModelClient(ModelClient):
                 "Gemini rejected the API key from %s (HTTP %d): %s"
                 % (self.key_env, code, detail))
         if code == 429 or code >= 500:
-            return ModelAPIError("Gemini API error (HTTP %d, retryable): %s"
-                                 % (code, detail))
-        return ModelAPIError("Gemini API error (HTTP %d, permanent): %s" % (code, detail),
-                             kind="permanent")
+            e = ModelAPIError("Gemini API error (HTTP %d, retryable): %s" % (code, detail))
+            e.status = code
+            return e
+        e = ModelAPIError("Gemini API error (HTTP %d, permanent): %s" % (code, detail),
+                          kind="permanent")
+        e.status = code
+        return e
 
     @staticmethod
     def _extract_text(raw):
@@ -235,3 +246,81 @@ class GeminiModelClient(ModelClient):
         if not text:
             raise MalformedModelOutput("Gemini reply contained no text parts")
         return text
+
+
+def parse_model_list(text):
+    """'a, b,,a' -> ['a', 'b'] (order kept, duplicates and blanks dropped)."""
+    out = []
+    for m in str(text or "").split(","):
+        m = m.strip()
+        if m and m not in out:
+            out.append(m)
+    return out
+
+
+def _walkable(err):
+    """Errors another model could plausibly avoid: overload, rate limit, network, timeout,
+    or this model name not existing (404). Auth, bad request and bad output never walk."""
+    if isinstance(err, ModelAuthError):
+        return False
+    if getattr(err, "status", None) == 404:
+        return True
+    return getattr(err, "kind", None) in ("retryable", "timeout")
+
+
+class GeminiFallbackClient(ModelClient):
+    """Ordered list of Gemini models. A call goes to the first model; on a walkable failure
+    (see _walkable) it moves to the next. The model that finally answered, and every model
+    skipped on the way, are available from last_call() (per thread)."""
+
+    name = "gemini"
+
+    def __init__(self, models, *, client_factory=None, **kw):
+        self.models = list(models)
+        if not self.models:
+            raise ValueError("GeminiFallbackClient needs at least one model name")
+        self.model = self.models[0]
+        self._factory = client_factory or (lambda m: GeminiModelClient(model=m, **kw))
+        self._clients = {}
+        self._dead = set()          # model names the API said do not exist (404): not retried this process
+        self._tl = threading.local()
+
+    def last_call(self):
+        return getattr(self._tl, "info", None)
+
+    def _client(self, m):
+        c = self._clients.get(m)
+        if c is None:
+            c = self._clients[m] = self._factory(m)
+        return c
+
+    def generate(self, prompt, *, timeout=None):
+        started = time.monotonic()
+        total = None if timeout is None else max(0.1, float(timeout))
+        skipped, errors = [], []
+        live = [m for m in self.models if m not in self._dead] or list(self.models)
+        n = len(live)
+        for i, m in enumerate(live):
+            budget = None
+            if total is not None:
+                remaining = max(0.1, total - (time.monotonic() - started))
+                # leave time for the rest of the chain: every model but the last gets half
+                budget = remaining if i == n - 1 else max(0.1, remaining * 0.5)
+            try:
+                text = self._client(m).generate(prompt, timeout=budget)
+            except ModelError as e:
+                errors.append((m, e))
+                if getattr(e, "status", None) == 404:
+                    self._dead.add(m)
+                skipped.append({"model": m, "kind": e.kind, "error": str(e)[:160].replace("\n", " ")})
+                if not _walkable(e):
+                    self._tl.info = {"model": None, "skipped": skipped}
+                    raise
+                continue
+            self._tl.info = {"model": m, "skipped": skipped}
+            return text
+        self._tl.info = {"model": None, "skipped": skipped}
+        all404 = all(getattr(e, "status", None) == 404 for _, e in errors)
+        kind = "permanent" if all404 else "retryable"
+        raise ModelAPIError("all %d model(s) failed: %s" % (
+            len(errors), "; ".join("%s: %s" % (m, str(e)[:100].replace("\n", " ")) for m, e in errors)), kind=kind)

@@ -48,11 +48,21 @@ class FakeAPI:
         self.calls.append(("comments", number))
         return list(self.comments_by[number])
 
+    next_id = 1000
+
     def post_comment(self, number, body):
-        self.calls.append(("post", number))
-        if self.fail_post:
+        is_claim = "orchestrator-claim:v1" in body
+        self.calls.append(("claim" if is_claim else "post", number))
+        if self.fail_post and not is_claim:
             raise GitHubError("boom", status=500)
-        self.comments_by[number].append({"body": body})
+        FakeAPI.next_id += 1
+        self.comments_by[number].append({"body": body, "id": FakeAPI.next_id})
+        return {"id": FakeAPI.next_id}
+
+    def delete_comment(self, comment_id):
+        self.calls.append(("delete", comment_id))
+        for n, cs in self.comments_by.items():
+            self.comments_by[n] = [c for c in cs if c.get("id") != comment_id]
 
     def close_issue(self, number):
         self.calls.append(("close", number))
@@ -172,7 +182,7 @@ class TestIdempotency(Base):
 
         def racing(number):
             n["c"] += 1
-            if n["c"] == 2:   # between the first scan and publishing, another run answers
+            if n["c"] == 3:   # between claiming and publishing, another run answers
                 api.comments_by[number].append({"body": gr.marker(number, "completed")})
             return real(number)
         api.comments = racing
@@ -424,8 +434,16 @@ class TestRealHttpAgainstLocalServer(unittest.TestCase):
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 state["log"].append(("POST", self.path, self.headers.get("Authorization")))
+                body["id"] = 500 + len(state["log"])
                 state["comments"][7].append(body)
-                self._send({"id": 1})
+                self._send({"id": body["id"]})
+
+            def do_DELETE(self):
+                state["log"].append(("DELETE", self.path, self.headers.get("Authorization")))
+                cid = int(self.path.rsplit("/", 1)[1])
+                state["comments"][7] = [c for c in state["comments"][7] if c.get("id") != cid]
+                self.send_response(204)          # GitHub answers 204 with no body
+                self.end_headers()
 
             def do_PATCH(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -441,7 +459,9 @@ class TestRealHttpAgainstLocalServer(unittest.TestCase):
             rc = gr.run(e, client=good("Paris"), out=lines.append)
             self.assertEqual(rc, 0, lines)
             self.assertEqual(state["issues"][7]["state"], "closed")
+            self.assertEqual(len(state["comments"][7]), 1)       # the in-progress note was deleted
             self.assertIn("Paris", state["comments"][7][0]["body"])
+            self.assertIn("DELETE", [m for m, _, _ in state["log"]])
             self.assertTrue(all(a == "Bearer tok" for _, _, a in state["log"]))
             n = len(state["comments"][7])
             self.assertEqual(gr.run(e, client=good("Paris"), out=lambda s: None), 0)

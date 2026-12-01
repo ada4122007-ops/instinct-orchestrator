@@ -16,7 +16,9 @@ Config (JSON; every key optional except paths default under ``base_dir``):
     exit_when_idle      exit once the inbox is empty and nothing is pending (default false)
     max_run_seconds     wall-clock limit for one run: after it the service stops intake, drains and
                         exits with reason time_limit (unfinished work is re-queued). Default none.
-    gemini_model        Gemini model name (default gemini-3.1-flash-lite; env GEMINI_MODEL also works)
+    gemini_model        Gemini model name (env GEMINI_MODEL also works)
+    gemini_models       ordered list (or env GEMINI_MODELS, comma separated): fall back to the next
+                        model on a retryable failure. Default chain: DEFAULT_MODEL_CHAIN.
     mock_delay          seconds the mock client sleeps per call (testing; default 0)
     mock_reply          reply used by the mock client (default: echoes prompt as answer)
 
@@ -40,7 +42,8 @@ import threading
 import time
 
 from .agent import ModelWorker, RESULT_ACCEPTANCE
-from .modelclient import GeminiModelClient, MockModelClient, DEFAULT_KEY_ENV
+from .modelclient import (GeminiModelClient, GeminiFallbackClient, MockModelClient, DEFAULT_KEY_ENV,
+                          DEFAULT_MODEL_CHAIN, parse_model_list)
 from .orchestrator import Orchestrator, OwnershipError
 from .policy import RetryPolicy
 from .verification import VerificationEngine
@@ -51,7 +54,7 @@ DEFAULTS = {
     "max_tasks_per_run": 1000, "attempt_timeout": 60.0, "max_attempts": 3,
     "lease_seconds": 30.0, "ownership_ttl": None, "poll_interval": 0.05,
     "shutdown_grace": 10.0, "exit_when_idle": False, "mock_reply": None,
-    "mock_delay": 0.0, "gemini_model": None, "max_run_seconds": None,
+    "mock_delay": 0.0, "gemini_model": None, "gemini_models": None, "max_run_seconds": None,
 }
 _ID_OK = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 
@@ -100,13 +103,28 @@ def load_config(path_or_dict):
     return cfg
 
 
+def gemini_model_list(cfg, environ):
+    """Precedence: cfg gemini_models, cfg gemini_model, env GEMINI_MODELS, env GEMINI_MODEL,
+    then the default fallback chain."""
+    for value in (cfg.get("gemini_models"), cfg.get("gemini_model"),
+                  environ.get("GEMINI_MODELS"), environ.get("GEMINI_MODEL")):
+        if isinstance(value, (list, tuple)):
+            value = ",".join(str(v) for v in value)
+        names = parse_model_list(value)
+        if names:
+            return names
+    return list(DEFAULT_MODEL_CHAIN)
+
+
 def build_client(cfg, environ=None):
     environ = os.environ if environ is None else environ
     has_key = bool((environ.get(DEFAULT_KEY_ENV) or "").strip())
     mode = cfg["model"]
     if mode == "gemini" or (mode == "auto" and has_key):
-        model = cfg.get("gemini_model") or (environ.get("GEMINI_MODEL") or "").strip()
-        return GeminiModelClient(model=model) if model else GeminiModelClient()
+        models = gemini_model_list(cfg, environ)
+        if len(models) == 1:
+            return GeminiModelClient(model=models[0])      # single-model behaviour, unchanged
+        return GeminiFallbackClient(models)
     reply = cfg.get("mock_reply")
     if reply is None:
         base = lambda prompt: json.dumps({"answer": prompt})  # noqa: E731

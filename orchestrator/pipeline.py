@@ -71,6 +71,10 @@ class CountingClient:
         self.model = getattr(inner, "model", None)
         self.budget = budget
 
+    def last_call(self):
+        f = getattr(self.inner, "last_call", None)
+        return f() if callable(f) else None
+
     def generate(self, prompt, *, timeout=None):
         b = self.budget
         with b.lock:
@@ -115,7 +119,7 @@ class Pipeline:
         self.budget = Budget(self.max_calls, self.deadline, self.clock)
         self.counting = self.budget
         self.out = {"status": "failed", "mode": "pipeline", "answer": None, "plan": [], "steps": [],
-                    "planner": None, "reviews": [], "model_calls": 0, "seconds": 0.0,
+                    "planner": None, "reviews": [], "models_used": [], "fallbacks": [], "model_calls": 0, "seconds": 0.0,
                     "failure_kind": None, "failed_stage": None, "error": None}
         if not isinstance(request, str) or not request.strip():
             self._fail("request", "invalid_input", "request must be a non-empty string")
@@ -195,6 +199,13 @@ class Pipeline:
                 outv = str(outv)
             if role is not REVIEWER and isinstance(outv, str):
                 outv = normalize_answer(outv)
+            full = r.get("output") or {}
+            res.update(model_used=full.get("model_used"), fallbacks=full.get("fallbacks"))
+            mu = full.get("model_used")
+            if mu and mu not in self.out["models_used"]:
+                self.out["models_used"].append(mu)
+            for fb in full.get("fallbacks") or []:
+                self.out["fallbacks"].append(dict(fb, stage=task_id))
             res.update(status="completed", output=outv,
                        verification={"verifier": v.get("verifier"), "passed": bool(v.get("passed")),
                                      "reasons": v.get("reasons")})
@@ -230,6 +241,7 @@ class Pipeline:
         body = "ORIGINAL REQUEST:\n%s\n\nUse at most %d steps." % (_clip(request, 6000), self.max_steps)
         p = self._call("planner", PLANNER, body, {"max_steps": self.max_steps})
         out["planner"] = {k: p[k] for k in ("status", "attempts", "seconds", "verification")}
+        out["planner"]["model_used"] = p.get("model_used")
         if p["status"] != "completed":
             return self._fail("planner", p["failure_kind"], p["error"])
         plan = [{"id": s["id"], "task": s["task"].strip()} for s in p["output"]["steps"]]
@@ -239,7 +251,8 @@ class Pipeline:
         for i, step in enumerate(plan):
             r = self._call("step-%d" % (i + 1), WORKER, self._step_body(request, plan, done, step))
             rec = {"id": step["id"], "task": step["task"], "status": r["status"],
-                   "attempts": r["attempts"], "seconds": r["seconds"], "verification": r["verification"]}
+                   "attempts": r["attempts"], "seconds": r["seconds"], "verification": r["verification"],
+                   "model_used": r.get("model_used")}
             out["steps"].append(rec)
             if r["status"] != "completed":
                 return self._fail("step:" + step["id"], r["failure_kind"], r["error"])

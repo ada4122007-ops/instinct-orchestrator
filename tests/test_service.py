@@ -15,7 +15,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 from orchestrator.service import Service, ConfigError, load_config, build_client  # noqa: E402
-from orchestrator.modelclient import (GeminiModelClient, MockModelClient,  # noqa: E402
+from orchestrator.modelclient import (GeminiModelClient, GeminiFallbackClient, MockModelClient,  # noqa: E402
                                       ModelAuthError, ModelAPIError)
 
 
@@ -106,7 +106,8 @@ class TestConfig(Base):
     def test_auto_model_selection(self):
         c = load_config({"base_dir": self.d})
         self.assertIsInstance(build_client(c, {}), MockModelClient)
-        self.assertIsInstance(build_client(c, {"GEMINI_API_KEY": "k"}), GeminiModelClient)
+        self.assertIsInstance(build_client(c, {"GEMINI_API_KEY": "k"}), GeminiFallbackClient)
+        self.assertIsInstance(build_client(c, {"GEMINI_API_KEY": "k", "GEMINI_MODEL": "m"}), GeminiModelClient)
         self.assertIsInstance(build_client(c, {"GEMINI_API_KEY": "  "}), MockModelClient)
         cm = load_config({"base_dir": self.d, "gemini_model": "custom-model"})
         self.assertEqual(build_client(cm, {"GEMINI_API_KEY": "k"}).model, "custom-model")

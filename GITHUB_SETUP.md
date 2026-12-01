@@ -55,3 +55,16 @@ API responses, the cron actually firing (it can be delayed or dropped under load
 - The reviewer's rejection only counts if it names a defect code, quotes text that really appears in
   the answer, and gives a non-formatting reason, and does not contradict itself. Otherwise it is
   treated as accept.
+
+## Stage 7 settings
+
+- `GEMINI_MODELS`: comma separated, ordered. A retryable failure (503, 429, network, timeout) or a
+  missing model (404) moves to the next name. Auth errors and bad requests (400) stop at once.
+  Precedence: `GEMINI_MODELS`, then `GEMINI_MODEL` (a single name, no fallback), then the built-in
+  chain (`DEFAULT_MODEL_CHAIN` in modelclient.py, names verified against the live API on 2026-12-01).
+  Set it in the workflow `env:` block. The comment names the model that actually answered and any
+  models skipped. The call cap counts one per chain call, not per underlying HTTP request.
+- `CLAIM_TTL_MINUTES` (default 20): a run posts an in-progress note on an issue before working on it.
+  A second run that sees a live note skips the issue and spends no attempt. The note is deleted when
+  the run ends and is superseded by any result comment. A note older than the TTL (crashed run) is
+  ignored. Two runs that claim at the same instant: the older comment wins, the other withdraws.

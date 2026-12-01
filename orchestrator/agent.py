@@ -119,6 +119,12 @@ class ModelWorker:
         }
         if "confidence" in data:
             result["confidence"] = data["confidence"]
+        last = getattr(self.client, "last_call", None)
+        info = last() if callable(last) else None
+        if info and info.get("model"):
+            result["model_used"] = info["model"]
+            if info.get("skipped"):
+                result["fallbacks"] = info["skipped"]
         return result
 
     def __call__(self, task):

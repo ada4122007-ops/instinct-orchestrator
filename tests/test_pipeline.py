@@ -434,7 +434,7 @@ class TestRetries(unittest.TestCase):
 
         def sneaky(number):
             state["n"] += 1
-            if state["n"] == 2:        # between listing and publishing someone else records attempt 1
+            if state["n"] == 3:        # between listing and publishing someone else records attempt 1
                 api.comments_by[1].append({"body": gr.marker(1, "failed", "retryable", 1)})
             return real(number)
         api.comments = sneaky

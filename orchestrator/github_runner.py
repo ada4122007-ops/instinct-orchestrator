@@ -44,6 +44,7 @@ import shutil
 import sys
 import tempfile
 import time
+import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -144,6 +145,9 @@ class GitHubAPI:
     def post_comment(self, number, body):
         return self.request("POST", "/repos/%s/issues/%d/comments" % (self.repo, number), {"body": body})
 
+    def delete_comment(self, comment_id):
+        return self.request("DELETE", "/repos/%s/issues/comments/%d" % (self.repo, comment_id))
+
     def close_issue(self, number):
         return self.request("PATCH", "/repos/%s/issues/%d" % (self.repo, number),
                             {"state": "closed", "state_reason": "completed"})
@@ -160,6 +164,11 @@ def _int_env(env, name, default, lo=1, hi=100000):
     if not lo <= v <= hi:
         raise RunnerConfigError("%s must be between %d and %d" % (name, lo, hi))
     return v
+
+
+def _run_token(env):
+    rid = re.sub(r"[^A-Za-z0-9_.-]", "", (env.get("GITHUB_RUN_ID") or "local"))[:20] or "local"
+    return "%s-%s" % (rid, uuid.uuid4().hex[:8])
 
 
 def settings(env):
@@ -180,7 +189,9 @@ def settings(env):
         "token": token, "repo": repo, "allow_mock": allow_mock,
         "label": (env.get("TASK_LABEL") or "task").strip(),
         "max_runs": _int_env(env, "ISSUE_MAX_RUNS", 3, 1, 20),
+        "claim_ttl_minutes": _int_env(env, "CLAIM_TTL_MINUTES", 20, 1, 240),
         "reviewer_model": (env.get("REVIEWER_MODEL") or "").strip(),
+        "run_token": _run_token(env),
         "pipeline_labels": [l.strip() for l in (env.get("PIPELINE_LABELS") or "pipeline,deep").split(",")
                             if l.strip()],
         "pipeline_max_steps": _int_env(env, "PIPELINE_MAX_STEPS", 5, 1, 8),
@@ -228,6 +239,34 @@ def scan_markers(comments, number):
     return completed, terminal, failures
 
 
+CLAIM_RE = re.compile(r"<!--\s*orchestrator-claim:v1\s+issue=(\d+)\s+run=([A-Za-z0-9_.-]+)\s+at=(\d+)\s*-->")
+
+
+def claim_marker(number, token, now):
+    return "<!-- orchestrator-claim:v1 issue=%d run=%s at=%d -->" % (number, token, int(now))
+
+
+def claim_comment(number, token, now, ttl_minutes):
+    return "\n".join([claim_marker(number, token, now),
+                      "A run is working on this issue now. This note disappears when the result is "
+                      "posted, and expires on its own after %d minutes if the run dies." % ttl_minutes])
+
+
+def active_claim_owner(comments, number, now, ttl_seconds):
+    """Run token of the oldest live claim, or None. A result comment (completed or failed)
+    posted after a claim supersedes it; a claim older than the TTL (crashed run) is ignored."""
+    live = []
+    for c in comments:
+        body = (c or {}).get("body") or ""
+        # position matters inside one comment too, but claims and results never share a comment
+        if MARKER_RE.search(body):
+            live = []
+        for m in CLAIM_RE.finditer(body):
+            if int(m.group(1)) == number and now - int(m.group(3)) < ttl_seconds:
+                live.append(m.group(2))
+    return live[0] if live else None
+
+
 def is_retryable(result):
     return (result.get("failure_kind") or "") in RETRYABLE_KINDS
 
@@ -263,8 +302,14 @@ def _answer_text(answer):
     return "```json\n%s\n```" % json.dumps(answer, indent=2, sort_keys=True)
 
 
+def _fallback_text(fbs):
+    return "; ".join("`%s` skipped (%s)" % (f.get("model"), f.get("kind")) for f in fbs or [])
+
+
 def completed_comment(number, result, model_name):
     out = result.get("output") or {}
+    used = "%s" % (out.get("model_used") or model_name)
+    note = " (fell back: %s)" % _fallback_text(out["fallbacks"]) if out.get("fallbacks") else ""
     ver = result.get("verification") or {}
     answer = neutralize(_answer_text(out.get("answer")))
     if len(answer) > MAX_COMMENT_CHARS:
@@ -272,8 +317,8 @@ def completed_comment(number, result, model_name):
     return "\n".join([
         marker(number, "completed"),
         "**Answer** (verified)", "", answer, "", "---",
-        "model `%s` · verifier `%s` passed · attempts %s · task `issue-%d`"
-        % (model_name, ver.get("verifier"), result.get("attempts"), number)])
+        "model `%s`%s · verifier `%s` passed · attempts %s · task `issue-%d`"
+        % (used, note, ver.get("verifier"), result.get("attempts"), number)])
 
 
 def _failure_header(result, cls, attempt, max_runs):
@@ -353,7 +398,11 @@ def pipeline_completed_comment(number, result, model_name):
         marker(number, "completed"),
         "**Answer** (verified, mode: pipeline)", "", answer, "", "---",
         "**Mode: pipeline** (planner, steps, reviewer)"] + _step_lines(result) + [
-        "model `%s` · model calls %s · %.1fs" % (model_name, result.get("model_calls"), result.get("seconds") or 0)])
+        "models used: %s · model calls %s · %.1fs" % (
+            ", ".join("`%s`" % m for m in result.get("models_used") or [model_name]),
+            result.get("model_calls"), result.get("seconds") or 0)] + (
+        ["fallbacks: " + "; ".join("%s: %s" % (f.get("stage"), _fallback_text([f]))
+                                   for f in result["fallbacks"])] if result.get("fallbacks") else []))
 
 
 def pipeline_failed_comment(number, result, cls="terminal", attempt=1, max_runs=1):
@@ -363,10 +412,24 @@ def pipeline_failed_comment(number, result, cls="terminal", attempt=1, max_runs=
         "- failure_kind: `%s` (%s)" % (result.get("failure_kind"), cls),
         "- failed at: `%s`" % result.get("failed_stage"),
         "- model calls: %s, seconds: %s" % (result.get("model_calls"), result.get("seconds")),
+        "- models used: %s" % (", ".join("`%s`" % m for m in result.get("models_used") or []) or "none answered"),
         "- error: %s" % err, "", "Steps taken:"] + (_step_lines(result) or ["- (none)"]) + _failure_footer(cls))
 
 
 def run(env=None, api=None, client=None, out=print, reviewer_client=None):
+    """Returns the process exit code. `api` and `client` are injectable for tests."""
+    claims = {"api": api, "ids": {}}
+    try:
+        return _run(env, api, client, out, reviewer_client, claims)
+    finally:
+        for number, cid in list(claims["ids"].items()):
+            try:
+                claims["api"].delete_comment(cid)
+            except Exception as e:  # cleanup is best effort; the result comment or the TTL supersedes it
+                out("issue #%d: could not remove the in-progress note: %s" % (number, e))
+
+
+def _run(env, api, client, out, reviewer_client, claims):
     """Returns the process exit code. `api` and `client` are injectable for tests."""
     env = dict(os.environ if env is None else env)
     try:
@@ -375,6 +438,7 @@ def run(env=None, api=None, client=None, out=print, reviewer_client=None):
         out("config error: %s" % e)
         return 2
     api = api or GitHubAPI(cfg["token"], cfg["repo"], cfg["api_url"])
+    claims["api"] = api
     errors = 0
     try:
         issues = _list_issues(api, cfg)
@@ -395,7 +459,8 @@ def run(env=None, api=None, client=None, out=print, reviewer_client=None):
             out("issue #%d: skipped, author not allowed" % number)
             continue
         try:
-            completed, terminal, failures = scan_markers(api.comments(number), number)
+            cms = api.comments(number)
+            completed, terminal, failures = scan_markers(cms, number)
         except GitHubError as e:
             out("issue #%d: cannot read comments: %s" % (number, e))
             errors += 1
@@ -411,6 +476,24 @@ def run(env=None, api=None, client=None, out=print, reviewer_client=None):
             continue
         if state == "failed":
             out("issue #%d: already has a terminal failure comment, skipped" % number)
+            continue
+        owner = active_claim_owner(cms, number, time.time(), cfg["claim_ttl_minutes"] * 60)
+        if owner and owner != cfg["run_token"]:
+            out("issue #%d: another run (%s) is working on it, skipped" % (number, owner))
+            continue
+        try:
+            api.post_comment(number, claim_comment(number, cfg["run_token"], time.time(), cfg["claim_ttl_minutes"]))
+            cms = api.comments(number)
+        except GitHubError as e:
+            out("issue #%d: could not post the in-progress note, skipped: %s" % (number, e))
+            errors += 1
+            continue
+        mine = [c.get("id") for c in cms if ("run=%s " % cfg["run_token"]) in ((c or {}).get("body") or "")
+                and CLAIM_RE.search(c.get("body") or "")]
+        if mine:
+            claims["ids"][number] = mine[-1]
+        if active_claim_owner(cms, number, time.time(), cfg["claim_ttl_minutes"] * 60) != cfg["run_token"]:
+            out("issue #%d: another run claimed it first, skipped" % number)
             continue
         if failures:
             out("issue #%d: retrying after %d temporary failure(s)" % (number, failures))
