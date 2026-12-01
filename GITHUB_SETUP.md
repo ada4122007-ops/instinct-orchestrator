@@ -112,3 +112,8 @@ Groq preset: if `EXTRA_PROVIDERS=groq` and `GROQ_MODELS` is unset, the model is 
 (verified live on 2026-12-01). Pin the reviewer to a provider with `REVIEWER_MODEL=groq/openai/gpt-oss-120b`
 (prefix = a configured extra provider; any other value keeps its Gemini meaning). Requests send an explicit
 User-Agent, because Groq's CDN rejects urllib's default one with HTTP 403 code 1010.
+
+OpenRouter preset: with `EXTRA_PROVIDERS=openrouter` and `OPENROUTER_MODELS` unset, the models are
+`nvidia/nemotron-3.5-super-vl:free`, `baidu/ernie-5.5-flash-preview:free`, `google/gemma-4-31b-it:free`
+(in that order; verified live 2026-12-01, gemma was rate limited upstream, which walks to the next one).
+Free-tier models change often: set OPENROUTER_MODELS to override.

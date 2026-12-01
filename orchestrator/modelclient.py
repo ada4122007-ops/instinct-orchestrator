@@ -486,7 +486,9 @@ class GeminiFallbackClient(FallbackChain):
 PROVIDER_PRESETS = {
     "groq": {"base_url": "https://api.groq.com/openai/v1", "key_env": "GROQ_API_KEY",
              "models": ["openai/gpt-oss-120b"]},
-    "openrouter": {"base_url": "https://openrouter.ai/api/v1", "key_env": "OPENROUTER_API_KEY"},
+    "openrouter": {"base_url": "https://openrouter.ai/api/v1", "key_env": "OPENROUTER_API_KEY",
+                   "models": ["nvidia/nemotron-3.5-super-vl:free", "baidu/ernie-5.5-flash-preview:free",
+                              "google/gemma-4-31b-it:free"]},
 }
 
 

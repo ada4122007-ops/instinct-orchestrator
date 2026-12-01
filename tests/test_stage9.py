@@ -298,11 +298,12 @@ class TestProviderConfig(unittest.TestCase):
             self.assertNotIn("key=", s["reason"])
 
     def test_no_models_or_no_base_url_skipped(self):
-        specs, skipped = alt_provider_specs({"EXTRA_PROVIDERS": "openrouter,custom", "OPENROUTER_API_KEY": "a",
+        specs, skipped = alt_provider_specs({"EXTRA_PROVIDERS": "nomodels,custom", "NOMODELS_API_KEY": "a",
+                                             "NOMODELS_BASE_URL": "https://x.test/v1",
                                              "CUSTOM_API_KEY": "b", "CUSTOM_MODELS": "m"})
         self.assertEqual(specs, [])
         reasons = {s["provider"]: s["reason"] for s in skipped}
-        self.assertIn("OPENROUTER_MODELS", reasons["openrouter"])
+        self.assertIn("NOMODELS_MODELS", reasons["nomodels"])
         self.assertIn("CUSTOM_BASE_URL", reasons["custom"])
 
     def test_custom_provider_and_key_env_override(self):
@@ -472,3 +473,14 @@ class TestLiveFindings(unittest.TestCase):
         self.assertIsNone(build_pinned_provider_client("gemini-3.1-flash-lite", e))
         self.assertIsNone(build_pinned_provider_client("other/model", e))
         self.assertIsNone(build_pinned_provider_client("groq/m", {"EXTRA_PROVIDERS": "groq"}))  # no key
+
+
+class TestOpenRouterDefaults(unittest.TestCase):
+    def test_openrouter_preset_default_models(self):
+        specs, _ = alt_provider_specs({"EXTRA_PROVIDERS": "openrouter", "OPENROUTER_API_KEY": "k"})
+        self.assertEqual(specs[0]["models"][0], "nvidia/nemotron-3.5-super-vl:free")
+        self.assertEqual(len(specs[0]["models"]), 3)
+        self.assertEqual(specs[0]["base_url"], "https://openrouter.ai/api/v1")
+        specs, _ = alt_provider_specs({"EXTRA_PROVIDERS": "openrouter", "OPENROUTER_API_KEY": "k",
+                                       "OPENROUTER_MODELS": "x:free"})
+        self.assertEqual(specs[0]["models"], ["x:free"])
