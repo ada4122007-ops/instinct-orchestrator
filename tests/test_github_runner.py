@@ -500,7 +500,7 @@ class TestWorkflowFile(unittest.TestCase):
         self.y = open(os.path.join(ROOT, ".github", "workflows", "issues.yml")).read()
 
     def test_triggers_and_runtime(self):
-        self.assertIn('cron: "0 * * * *"', self.y)
+        self.assertIn('cron: "17 * * * *"', self.y)
         self.assertNotIn("*/15", self.y)
         self.assertIn("issues:\n    types: [opened, labeled]", self.y)
         # event runs for issues without the task label are skipped before any runner starts

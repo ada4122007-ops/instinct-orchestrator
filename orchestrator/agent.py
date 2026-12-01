@@ -88,6 +88,49 @@ def parse_model_output(text):
     return data
 
 
+def lenient_verdict(text):
+    """Find a reviewer verdict in a model reply. Returns (answer_or_None, parsed).
+
+    Accepts {"verdict": ...}, {"answer": {"verdict": ...}}, a double-encoded JSON string, a
+    fenced block, or a verdict object embedded in prose. parsed is True only for a dict whose
+    verdict is exactly accept or reject."""
+    def ok(d):
+        return isinstance(d, dict) and d.get("verdict") in ("accept", "reject")
+
+    def dig(d):
+        if ok(d):
+            return d
+        if isinstance(d, dict) and "answer" in d:
+            a = d["answer"]
+            if isinstance(a, str) and a.strip().startswith("{"):
+                try:
+                    a = json.loads(a)
+                except ValueError:
+                    return None
+            return a if ok(a) else None
+        return None
+    if not isinstance(text, str):
+        return None, False
+    cleaned = _strip_fence(text)
+    try:
+        found = dig(json.loads(cleaned))
+        if found is not None:
+            return found, True
+    except ValueError:
+        pass
+    dec = json.JSONDecoder()
+    for i, ch in enumerate(cleaned):
+        if ch == "{":
+            try:
+                obj, _ = dec.raw_decode(cleaned[i:])
+            except ValueError:
+                continue
+            found = dig(obj)
+            if found is not None:
+                return found, True
+    return None, False
+
+
 class ModelWorker:
     """A worker the orchestrator can run. Construct with any ModelClient."""
 
@@ -110,7 +153,12 @@ class ModelWorker:
         if progress is not None:
             progress("calling model %s" % self.client.name)
         text = self.client.generate(prompt, timeout=timeout)
-        data = parse_model_output(text)
+        if payload.get("lenient_reply"):
+            # reviewer mode: never raise on shape; hand back what was said so the caller can repair
+            answer, parsed = lenient_verdict(text)
+            data = {"answer": answer}
+        else:
+            data = parse_model_output(text)
         result = {
             "answer": data["answer"],
             "model": self.client.name,
@@ -119,6 +167,9 @@ class ModelWorker:
         }
         if "confidence" in data:
             result["confidence"] = data["confidence"]
+        if payload.get("lenient_reply"):
+            result["parsed"] = parsed
+            result["raw_text"] = text[:4000]
         last = getattr(self.client, "last_call", None)
         info = last() if callable(last) else None
         if info and info.get("model"):

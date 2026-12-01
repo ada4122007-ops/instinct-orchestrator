@@ -52,6 +52,7 @@ import urllib.request
 from .agent import RESULT_ACCEPTANCE  # noqa: F401  (documented result contract)
 from .modelclient import DEFAULT_KEY_ENV
 from .pipeline import Pipeline
+from .roles import REVIEW_PATHS
 from .service import Service, build_client, load_config, ConfigError
 from .submit import submit as submit_task
 
@@ -397,8 +398,10 @@ def _step_lines(result):
             i, st.get("id"), neutralize(st.get("task") or "")[:120].replace("\n", " "), st.get("status"),
             v.get("verifier"), "passed" if v.get("passed") else "FAILED"))
     for rv in result.get("reviews") or []:
-        lines.append("- review %d: **%s**%s" % (
+        lines.append("- review %d: **%s** [verdict parsed: %s]%s" % (
             rv.get("round"), rv.get("verdict"),
+            {"first": "first call", "repair": "after repair call",
+             "unstructured": "NOT PARSED, accepted by default"}.get(rv.get("parse_path"), "n/a"),
             (" (" + neutralize("; ".join(rv.get("reasons") or []))[:400] + ")") if rv.get("reasons") else
             (" (" + neutralize(rv.get("note") or "")[:300] + ")") if rv.get("note") else ""))
     return lines
@@ -527,6 +530,7 @@ def _run(env, api, client, out, reviewer_client, claims):
         return 1 if errors else 0
 
     run_started = time.monotonic()
+    paths0 = dict(REVIEW_PATHS)
     base = tempfile.mkdtemp(prefix="orch-gh-")
     try:
         sv_cfg = {"base_dir": base, "exit_when_idle": True, "workers": 2,
@@ -584,8 +588,9 @@ def _run(env, api, client, out, reviewer_client, claims):
                                   max_seconds=min(cfg["pipeline_max_seconds"], remaining),
                                   step_timeout=float(cfg["issue_timeout"]),
                                   max_attempts=cfg["max_attempts"]).run(build_prompt(issue))
-                out("issue #%d: pipeline %s in %.1fs, %s model calls"
-                    % (number, result["status"], result["seconds"], result["model_calls"]))
+                out("issue #%d: pipeline %s in %.1fs, %s model calls, reviewer verdict parse: %s"
+                    % (number, result["status"], result["seconds"], result["model_calls"],
+                       ",".join(r.get("parse_path") or "n/a" for r in result.get("reviews") or []) or "none"))
             elif result is None:
                 path = os.path.join(base, "results", "issue-%d.json" % number)
                 if not os.path.exists(path):
@@ -597,6 +602,10 @@ def _run(env, api, client, out, reviewer_client, claims):
                                    cfg["retry_cooldown_minutes"])
     finally:
         shutil.rmtree(base, ignore_errors=True)
+    delta = {k: REVIEW_PATHS[k] - paths0.get(k, 0) for k in ("first", "repair", "unstructured")}
+    if sum(delta.values()):
+        out("reviewer verdict parse paths this run: first=%d repair=%d unstructured=%d"
+            % (delta["first"], delta["repair"], delta["unstructured"]))
     return 1 if errors else 0
 
 

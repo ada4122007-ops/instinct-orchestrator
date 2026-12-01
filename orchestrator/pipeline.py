@@ -36,7 +36,8 @@ from .agent import ModelWorker
 from .modelclient import ModelError, ModelTimeout
 from .orchestrator import Orchestrator
 from .policy import RetryPolicy
-from .roles import (ROLES, PLANNER, WORKER, REVIEWER, HARD_MAX_STEPS, register_all, interpret_review,
+from .roles import (ROLES, PLANNER, WORKER, REVIEWER, REVIEWER_REPAIR, REVIEW_PATHS, HARD_MAX_STEPS,
+                    register_all, interpret_review,
                     normalize_answer)
 from .verification import VerificationEngine
 from .workers import ThreadRunner
@@ -176,7 +177,7 @@ class Pipeline:
         payload = {"prompt": role.prompt(body), "role": role.name}
         payload.update(extra or {})
         t0 = self.clock()
-        needs = ["review"] if (role is REVIEWER and self.reviewer_client is not None) else ["llm"]
+        needs = ["review"] if (role.name == "reviewer" and self.reviewer_client is not None) else ["llm"]
         self.orch.submit(payload, task_id=task_id, requires=needs,
                          acceptance={"verifier": "callable", "name": role.verifier_name},
                          attempt_timeout=min(self.step_timeout, remaining),
@@ -197,10 +198,11 @@ class Pipeline:
             outv = (r.get("output") or {}).get("answer")
             if isinstance(outv, (int, float)) and not isinstance(outv, bool):
                 outv = str(outv)
-            if role is not REVIEWER and isinstance(outv, str):
+            if role.name != "reviewer" and isinstance(outv, str):
                 outv = normalize_answer(outv)
             full = r.get("output") or {}
-            res.update(model_used=full.get("model_used"), fallbacks=full.get("fallbacks"))
+            res.update(model_used=full.get("model_used"), fallbacks=full.get("fallbacks"),
+                       parsed=full.get("parsed"), raw_text=full.get("raw_text"))
             mu = full.get("model_used")
             if mu and mu not in self.out["models_used"]:
                 self.out["models_used"].append(mu)
@@ -262,18 +264,20 @@ class Pipeline:
         final = done[-1]["output"]
         # 4. reviewer: a rejection counts only with a specific, checkable defect; one retry
         for round_no in (1, 2):
-            rv = self._call("review-%d" % round_no, REVIEWER, self._review_body(request, plan, done, final))
-            if rv["status"] == "completed":
-                verdict = interpret_review(rv["output"], final)
-            elif rv["failure_kind"] in ("malformed_output", "verification_failed", "invalid_input"):
-                verdict = {"verdict": "accept", "defects": [],
-                           "note": "reviewer output was unusable (%s); treated as accept" % rv["failure_kind"]}
-            else:
+            rv, path = self._review(round_no, request, plan, done, final)
+            if rv["status"] != "completed":
                 return self._fail("reviewer", rv["failure_kind"], rv["error"])
+            if path == "unstructured":
+                verdict = {"verdict": "accept", "defects": [],
+                           "note": "reviewer did not return a structured verdict even after one repair call; "
+                                   "treated as accept (nothing was checked)"}
+            else:
+                verdict = interpret_review(rv["output"], final)
             review = {"round": round_no, "verdict": verdict["verdict"], "defects": verdict["defects"],
                       "reasons": ["%s: %s (quote: %s)" % (d["code"], d["reason"], d["quote"])
                                   for d in verdict["defects"]],
-                      "note": verdict["note"], "verification": rv["verification"]}
+                      "note": verdict["note"], "parse_path": path, "verification": rv["verification"],
+                      "model_used": rv.get("model_used"), "raw_reply": (rv.get("raw_text") or "")[:600]}
             out["reviews"].append(review)
             if verdict["verdict"] == "accept":
                 out["status"] = "completed"
@@ -295,6 +299,29 @@ class Pipeline:
             rec["output"] = r["output"]
             done[-1] = {"id": last["id"], "output": r["output"]}
             final = r["output"]
+
+    def _review(self, round_no, request, plan, done, final):
+        """One review: first call, and at most ONE repair call if the verdict was not structured.
+        Returns (call_result, path) with path first | repair | unstructured."""
+        body = self._review_body(request, plan, done, final)
+        rv = self._call("review-%d" % round_no, REVIEWER, body, {"lenient_reply": True})
+        if rv["status"] != "completed":
+            return rv, None
+        if rv.get("parsed"):
+            REVIEW_PATHS["first"] += 1
+            return rv, "first"
+        bad = rv.get("raw_text") or ""
+        fix = ("YOUR PREVIOUS REPLY (not usable):\n" + _clip(bad, 1500) + "\n\nNow do the review again. "
+               "Required reply shape and examples are above.\n\n" + body)
+        rv2 = self._call("review-%d-repair" % round_no, REVIEWER_REPAIR, fix, {"lenient_reply": True})
+        if rv2["status"] != "completed":
+            return rv2, None
+        if rv2.get("parsed"):
+            REVIEW_PATHS["repair"] += 1
+            return rv2, "repair"
+        REVIEW_PATHS["unstructured"] += 1
+        rv2["raw_text"] = (rv2.get("raw_text") or "") or bad
+        return rv2, "unstructured"
 
     def _review_body(self, request, plan, done, final):
         lines = ["ORIGINAL REQUEST:\n" + _clip(request, 6000), "", "STEPS TAKEN:"]

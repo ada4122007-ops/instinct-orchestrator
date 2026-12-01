@@ -1,6 +1,6 @@
 # Running the orchestrator from GitHub issues (stage 4)
 
-An open issue with the `task` label is a task. Immediately when an issue is opened or labeled (and hourly as a safety net, and on manual dispatch) the
+An open issue with the `task` label is a task. Immediately when an issue is opened or labeled (and hourly at minute 17 as a safety net, and on manual dispatch) the
 workflow `.github/workflows/issues.yml` runs `python3 -m orchestrator.github_runner`, which
 answers each new task issue with Gemini, verifies the answer, comments on the issue and closes it.
 A failure is posted as a comment (with its failure_kind) and the issue stays open.
@@ -75,3 +75,14 @@ API responses, the cron actually firing (it can be delayed or dropped under load
 (`at=<epoch>` in its marker). A run that finds the issue less than that many minutes after the last
 retryable failure skips it without claiming it, running it, or posting anything. Retryable markers
 without a time (written before this setting) are not delayed.
+
+## Reviewer verdict parsing (stage 8)
+
+The reviewer is asked for one JSON object (`{"verdict": ..., "defects": [...]}`) with two worked
+examples. The client already sends `responseMimeType: application/json` on every call. The reply is
+read leniently (bare, wrapped in `answer`, fenced, embedded in prose, double-encoded). If it is still
+not a valid verdict, exactly ONE repair call sends back the invalid reply and the required shape.
+If that also fails, the review counts as "NOT PARSED" and is accepted by default, and the comment says
+so. Each comment shows the parse path per review (first call, after repair call, NOT PARSED). The
+run log prints per-issue paths and a per-run count line. The stage 6 rule is unchanged: only a
+rejection with a quoted, checkable defect fails the pipeline.

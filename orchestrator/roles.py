@@ -16,6 +16,7 @@ Verifiers are registered in the orchestrator's VerificationEngine under the name
 "role:planner", "role:worker" and "role:reviewer" and receive the worker result as
 untrusted input.
 """
+import collections
 import json
 import re
 
@@ -183,18 +184,37 @@ WORKER = Role(
     'Reply as a JSON object {"answer": "<your result for this step as a string>"} and nothing else.',
     verify_worker)
 
+REVIEWER_EXAMPLES = (
+    "EXAMPLE, correct answer (the request asked for 6 times 7 and the final answer is 42):\n"
+    '{"verdict": "accept", "defects": []}\n\n'
+    "EXAMPLE, wrong answer (the request asked for 6 times 7 and the final answer is 48):\n"
+    '{"verdict": "reject", "defects": [{"code": "wrong_result", "quote": "48", '
+    '"reason": "6 times 7 is 42, not 48"}]}')
+
 REVIEWER = Role(
     "reviewer",
     "You are the reviewer. Check whether the FINAL ANSWER is correct and complete for the ORIGINAL "
-    "REQUEST. Default to accept. Reject ONLY for a concrete, checkable defect: wrong result, missing "
-    "part, off-topic, contradicts the request, or an unsupported claim. For each defect copy the exact "
-    "offending text from the FINAL ANSWER as the quote. Do NOT reject for formatting, style, wording, "
-    "JSON-versus-plain-text, or anything you cannot quote. Decide once; do not change your mind inside the reply.",
-    'Reply as a JSON object. To accept: {"answer": {"verdict": "accept"}}. To reject: {"answer": {"verdict": '
-    '"reject", "defects": [{"code": "wrong_result|incomplete|off_topic|contradicts_request|unsupported_claim", '
-    '"quote": "<exact text from the FINAL ANSWER>", "reason": "<what is wrong and what it should be>"}]}} '
-    'and nothing else.',
+    "REQUEST. Do the arithmetic or the fact check yourself. Default to accept. Reject ONLY for a "
+    "concrete, checkable defect: wrong result, missing part, off-topic, contradicts the request, or an "
+    "unsupported claim. For each defect copy the exact offending text from the FINAL ANSWER as the quote. "
+    "Do NOT reject for formatting, style, wording, JSON-versus-plain-text, or anything you cannot quote. "
+    "Decide once; do not change your mind inside the reply.",
+    "Reply with ONE JSON object and nothing else (no prose, no code fence). Shape: "
+    '{"verdict": "accept" or "reject", "defects": [{"code": "wrong_result|incomplete|off_topic|'
+    'contradicts_request|unsupported_claim", "quote": "<exact text from the FINAL ANSWER>", "reason": "<what '
+    'is wrong and what it should be>"}]}. Use an empty defects list when you accept.\n\n' + REVIEWER_EXAMPLES,
     verify_reviewer)
+
+REVIEWER_REPAIR = Role(
+    "reviewer",
+    "Your previous review reply could not be used because it was not a valid verdict object. Review "
+    "again and reply in the required shape. Same rules as before: default to accept, reject only with a "
+    "quoted, checkable defect, never for formatting.",
+    REVIEWER.contract,
+    verify_reviewer)
+
+REVIEW_PATHS = collections.Counter()   # process-wide: first, repair, unstructured
+
 
 ROLES = {r.name: r for r in (PLANNER, WORKER, REVIEWER)}
 
