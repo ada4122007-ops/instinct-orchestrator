@@ -68,3 +68,10 @@ API responses, the cron actually firing (it can be delayed or dropped under load
   A second run that sees a live note skips the issue and spends no attempt. The note is deleted when
   the run ends and is superseded by any result comment. A note older than the TTL (crashed run) is
   ignored. Two runs that claim at the same instant: the older comment wins, the other withdraws.
+
+## Retry cooldown
+
+`RETRY_COOLDOWN_MINUTES` (default 10, 0 disables): a retryable failure comment records the time
+(`at=<epoch>` in its marker). A run that finds the issue less than that many minutes after the last
+retryable failure skips it without claiming it, running it, or posting anything. Retryable markers
+without a time (written before this setting) are not delayed.

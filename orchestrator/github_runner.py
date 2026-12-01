@@ -56,7 +56,7 @@ from .service import Service, build_client, load_config, ConfigError
 from .submit import submit as submit_task
 
 MARKER_RE = re.compile(r"<!--\s*orchestrator-result:v1\s+issue=(\d+)\s+status=(completed|failed)"
-                       r"(?:\s+class=(retryable|terminal))?(?:\s+attempt=(\d+))?\s*-->")
+                       r"(?:\s+class=(retryable|terminal))?(?:\s+attempt=(\d+))?(?:\s+at=(\d+))?\s*-->")
 # failure kinds a later run may succeed on. Everything else is terminal at once.
 RETRYABLE_KINDS = frozenset(("retryable", "timeout", "api_error", "unreachable", "rate_limited",
                              "lease_expired", "worker_unavailable"))
@@ -190,6 +190,7 @@ def settings(env):
         "label": (env.get("TASK_LABEL") or "task").strip(),
         "max_runs": _int_env(env, "ISSUE_MAX_RUNS", 3, 1, 20),
         "claim_ttl_minutes": _int_env(env, "CLAIM_TTL_MINUTES", 20, 1, 240),
+        "retry_cooldown_minutes": _int_env(env, "RETRY_COOLDOWN_MINUTES", 10, 0, 1440),
         "reviewer_model": (env.get("REVIEWER_MODEL") or "").strip(),
         "run_token": _run_token(env),
         "pipeline_labels": [l.strip() for l in (env.get("PIPELINE_LABELS") or "pipeline,deep").split(",")
@@ -211,13 +212,25 @@ def neutralize(text):
     return str(text).replace("@", "@\u200b")
 
 
-def marker(number, status, cls=None, attempt=None):
+def marker(number, status, cls=None, attempt=None, at=None):
     extra = ""
     if cls:
         extra += " class=%s" % cls
     if attempt:
         extra += " attempt=%d" % attempt
+    if at:
+        extra += " at=%d" % int(at)
     return "<!-- orchestrator-result:v1 issue=%d status=%s%s -->" % (number, status, extra)
+
+
+def last_retry_at(comments, number):
+    """Epoch seconds of the newest retryable failure comment that recorded a time, else None."""
+    best = None
+    for c in comments:
+        for m in MARKER_RE.finditer((c or {}).get("body") or ""):
+            if int(m.group(1)) == number and m.group(2) == "failed" and m.group(3) == "retryable" and m.group(5):
+                best = max(best or 0, int(m.group(5)))
+    return best
 
 
 def scan_markers(comments, number):
@@ -332,18 +345,19 @@ def _failure_header(result, cls, attempt, max_runs):
             % attempt, ""]
 
 
-def _failure_footer(cls):
+def _failure_footer(cls, cooldown=0):
     if cls == "retryable":
-        return ["", "This issue stays open and will be retried. Nothing to do."]
+        gap = " No sooner than %d minutes from now." % cooldown if cooldown else ""
+        return ["", "This issue stays open and will be retried.%s Nothing to do." % gap]
     return ["", "This issue stays open. Delete this comment to make the next run try again."]
 
 
-def failed_comment(number, result, cls="terminal", attempt=1, max_runs=1):
+def failed_comment(number, result, cls="terminal", attempt=1, max_runs=1, cooldown=0):
     err = neutralize(result.get("error") or "no error detail")[:2000]
-    return "\n".join([marker(number, "failed", cls, attempt)] + _failure_header(result, cls, attempt, max_runs) + [
+    return "\n".join([marker(number, "failed", cls, attempt, at=time.time() if cls == "retryable" else None)] + _failure_header(result, cls, attempt, max_runs) + [
         "- failure_kind: `%s` (%s)" % (result.get("failure_kind"), cls),
         "- attempts this run: %s" % result.get("attempts"),
-        "- error: %s" % err] + _failure_footer(cls))
+        "- error: %s" % err] + _failure_footer(cls, cooldown))
 
 
 def _nonempty_answer(ctx):
@@ -405,15 +419,15 @@ def pipeline_completed_comment(number, result, model_name):
                                    for f in result["fallbacks"])] if result.get("fallbacks") else []))
 
 
-def pipeline_failed_comment(number, result, cls="terminal", attempt=1, max_runs=1):
+def pipeline_failed_comment(number, result, cls="terminal", attempt=1, max_runs=1, cooldown=0):
     err = neutralize(result.get("error") or "no error detail")[:2000]
-    return "\n".join([marker(number, "failed", cls, attempt)] + _failure_header(result, cls, attempt, max_runs) + [
+    return "\n".join([marker(number, "failed", cls, attempt, at=time.time() if cls == "retryable" else None)] + _failure_header(result, cls, attempt, max_runs) + [
         "Mode: pipeline",
         "- failure_kind: `%s` (%s)" % (result.get("failure_kind"), cls),
         "- failed at: `%s`" % result.get("failed_stage"),
         "- model calls: %s, seconds: %s" % (result.get("model_calls"), result.get("seconds")),
         "- models used: %s" % (", ".join("`%s`" % m for m in result.get("models_used") or []) or "none answered"),
-        "- error: %s" % err, "", "Steps taken:"] + (_step_lines(result) or ["- (none)"]) + _failure_footer(cls))
+        "- error: %s" % err, "", "Steps taken:"] + (_step_lines(result) or ["- (none)"]) + _failure_footer(cls, cooldown))
 
 
 def run(env=None, api=None, client=None, out=print, reviewer_client=None):
@@ -477,6 +491,12 @@ def _run(env, api, client, out, reviewer_client, claims):
         if state == "failed":
             out("issue #%d: already has a terminal failure comment, skipped" % number)
             continue
+        if failures and cfg["retry_cooldown_minutes"]:
+            last = last_retry_at(cms, number)
+            if last is not None and time.time() - last < cfg["retry_cooldown_minutes"] * 60:
+                out("issue #%d: cooling down after a temporary failure (%d min gap), skipped"
+                    % (number, cfg["retry_cooldown_minutes"]))
+                continue
         owner = active_claim_owner(cms, number, time.time(), cfg["claim_ttl_minutes"] * 60)
         if owner and owner != cfg["run_token"]:
             out("issue #%d: another run (%s) is working on it, skipped" % (number, owner))
@@ -573,13 +593,14 @@ def _run(env, api, client, out, reviewer_client, claims):
                     continue
                 with open(path) as f:
                     result = json.load(f)
-            errors += _publish(api, number, result, model_name, out, prior[number], cfg["max_runs"])
+            errors += _publish(api, number, result, model_name, out, prior[number], cfg["max_runs"],
+                                   cfg["retry_cooldown_minutes"])
     finally:
         shutil.rmtree(base, ignore_errors=True)
     return 1 if errors else 0
 
 
-def _publish(api, number, result, model_name, out, prior=0, max_runs=1):
+def _publish(api, number, result, model_name, out, prior=0, max_runs=1, cooldown=0):
     """Post the comment, then close if verified. Returns number of errors (0 or 1)."""
     try:
         # re-check right before writing: never double-post, never double-count an attempt
@@ -597,7 +618,7 @@ def _publish(api, number, result, model_name, out, prior=0, max_runs=1):
             attempt = prior + 1
             cls = "retryable" if (is_retryable(result) and attempt < max_runs) else "terminal"
             api.post_comment(number, (pipeline_failed_comment if piped else failed_comment)(
-                number, result, cls, attempt, max_runs))
+                number, result, cls, attempt, max_runs, cooldown))
             out("issue #%d: FAILED (%s, %s, attempt %d of %d), failure comment posted, left open"
                 % (number, result.get("failure_kind"), cls, attempt, max_runs))
         return 0

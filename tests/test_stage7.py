@@ -405,5 +405,99 @@ class TestClaims(unittest.TestCase):
         self.assertEqual((mm.group(1), mm.group(2), mm.group(3)), ("7", "123-abc", "1700000000"))
 
 
+class TestCooldown(unittest.TestCase):
+    def go(self, api, client, **kw):
+        lines = []
+        rc = gr.run(env(**kw), api=api, client=client, out=lines.append)
+        self.log = "\n".join(lines)
+        return rc
+
+    def test_setting_default_and_disable(self):
+        base = {k: v for k, v in env().items() if k != "RETRY_COOLDOWN_MINUTES"}
+        self.assertEqual(gr.settings(base)["retry_cooldown_minutes"], 10)
+        self.assertEqual(gr.settings(env(RETRY_COOLDOWN_MINUTES="0"))["retry_cooldown_minutes"], 0)
+        self.assertEqual(gr.settings(env(RETRY_COOLDOWN_MINUTES="30"))["retry_cooldown_minutes"], 30)
+
+    def test_failure_marker_records_time_and_comment_states_gap(self):
+        api = FakeAPI()
+        api.add(1)
+        before = int(time.time())
+        self.go(api, MockModelClient(ModelAPIError("503")), RETRY_COOLDOWN_MINUTES="10")
+        body = api.comments_by[1][0]["body"]
+        m = gr.MARKER_RE.search(body)
+        self.assertEqual(m.group(3), "retryable")
+        self.assertGreaterEqual(int(m.group(5)), before)
+        self.assertIn("No sooner than 10 minutes", body)
+
+    def test_second_run_inside_cooldown_skips_and_spends_nothing(self):
+        api = FakeAPI()
+        api.add(1)
+        self.go(api, MockModelClient(ModelAPIError("503")), RETRY_COOLDOWN_MINUTES="10")
+        calls_before = list(api.calls)
+        c = good("42")
+        self.assertEqual(self.go(api, c, RETRY_COOLDOWN_MINUTES="10"), 0, self.log)
+        self.assertEqual(c.calls, [])
+        self.assertIn("cooling down", self.log)
+        self.assertEqual(api.calls[len(calls_before):].count(("claim", 1)), 0)   # no claim, no write
+        self.assertEqual([x[0] for x in api.calls[len(calls_before):] if x[0] in ("claim", "post", "delete", "close")], [])
+        self.assertEqual(len(api.comments_by[1]), 1)
+        self.assertEqual(api.issues[1]["state"], "open")
+        self.assertEqual(gr.scan_markers(api.comments_by[1], 1), (False, False, 1))
+
+    def test_retries_after_cooldown_passes(self):
+        api = FakeAPI()
+        past = int(time.time()) - 11 * 60
+        api.add(1, comments=[gr.marker(1, "failed", "retryable", 1, at=past)])
+        c = good("42")
+        self.assertEqual(self.go(api, c, RETRY_COOLDOWN_MINUTES="10"), 0, self.log)
+        self.assertEqual(len(c.calls), 1)
+        self.assertEqual(api.issues[1]["state"], "closed")
+
+    def test_boundary(self):
+        for age, expect_calls in ((9 * 60 + 50, 0), (10 * 60 + 5, 1)):
+            api = FakeAPI()
+            api.add(1, comments=[gr.marker(1, "failed", "retryable", 1, at=int(time.time()) - age)])
+            c = good("42")
+            self.go(api, c, RETRY_COOLDOWN_MINUTES="10")
+            self.assertEqual(len(c.calls), expect_calls, age)
+
+    def test_zero_disables_cooldown(self):
+        api = FakeAPI()
+        api.add(1)
+        self.go(api, MockModelClient(ModelAPIError("503")), RETRY_COOLDOWN_MINUTES="0")
+        c = good("42")
+        self.go(api, c, RETRY_COOLDOWN_MINUTES="0")
+        self.assertEqual(api.issues[1]["state"], "closed")
+
+    def test_old_marker_without_time_is_not_blocked(self):
+        api = FakeAPI()
+        api.add(1, comments=[gr.marker(1, "failed", "retryable", 1)])
+        c = good("42")
+        self.go(api, c, RETRY_COOLDOWN_MINUTES="10")
+        self.assertEqual(len(c.calls), 1)
+
+    def test_uses_newest_failure_time_and_ignores_other_issues_and_terminal(self):
+        now = int(time.time())
+        cms = [{"body": gr.marker(1, "failed", "retryable", 1, at=now - 5000)},
+               {"body": gr.marker(1, "failed", "retryable", 2, at=now - 100)},
+               {"body": gr.marker(2, "failed", "retryable", 1, at=now)},
+               {"body": gr.marker(1, "failed", "terminal", 3, at=now)}]
+        self.assertEqual(gr.last_retry_at(cms, 1), now - 100)
+        self.assertIsNone(gr.last_retry_at([], 1))
+
+    def test_cooldown_does_not_touch_new_issues_or_terminal_and_pipeline_path(self):
+        api = FakeAPI()
+        api.add(1, labels=("pipeline",))
+        api.add(2)
+        api.add(3, comments=[gr.marker(3, "failed", "terminal", 1, at=int(time.time()) - 5)])
+        c = good("42")
+        self.go(api, MockModelClient(ModelAPIError("503"), ModelAPIError("503")), RETRY_COOLDOWN_MINUTES="10",
+                MAX_ATTEMPTS="1")
+        # pipeline issue 1 failed retryably, issue 2 failed retryably (script exhausted), issue 3 terminal untouched
+        self.assertEqual(len(api.comments_by[3]), 1)
+        self.assertIn("class=retryable", api.comments_by[1][0]["body"] + api.comments_by[2][0]["body"])
+
+
+
 if __name__ == "__main__":
     unittest.main()

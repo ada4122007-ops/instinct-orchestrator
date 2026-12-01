@@ -76,7 +76,8 @@ class FakeAPI:
 
 def env(**kw):
     e = {"GITHUB_TOKEN": "tok", "GITHUB_REPOSITORY": REPO, "GEMINI_API_KEY": "k",
-         "ISSUE_TIMEOUT": "20", "MAX_RUN_SECONDS": "60", "MAX_ATTEMPTS": "1"}
+         "ISSUE_TIMEOUT": "20", "MAX_RUN_SECONDS": "60", "MAX_ATTEMPTS": "1",
+         "RETRY_COOLDOWN_MINUTES": "0"}
     e.update(kw)
     return e
 
