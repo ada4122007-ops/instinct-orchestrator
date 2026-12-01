@@ -174,6 +174,8 @@ class ModelWorker:
         info = last() if callable(last) else None
         if info and info.get("model"):
             result["model_used"] = info["model"]
+            if info.get("provider"):
+                result["provider_used"] = info["provider"]
             if info.get("skipped"):
                 result["fallbacks"] = info["skipped"]
         return result

@@ -86,3 +86,29 @@ If that also fails, the review counts as "NOT PARSED" and is accepted by default
 so. Each comment shows the parse path per review (first call, after repair call, NOT PARSED). The
 run log prints per-issue paths and a per-run count line. The stage 6 rule is unchanged: only a
 rejection with a quoted, checkable defect fails the pipeline.
+
+## Second provider (stage 9)
+
+Any OpenAI-compatible `/chat/completions` endpoint can be added behind the Gemini chain. Order of
+attempts: the Gemini models, then each extra provider's models, on retryable failures only (503,
+429, 408, network, timeout, or a model name that does not exist). Auth errors and bad requests stop
+the chain, same as before.
+
+1. Add the key as a repository secret: `GROQ_API_KEY` and/or `OPENROUTER_API_KEY`. The key is only
+   ever sent in the `Authorization` header and is scrubbed from error text.
+2. Add repository variables (Settings > Secrets and variables > Actions > Variables):
+   `EXTRA_PROVIDERS` = `groq` (or `openrouter`, or `groq,openrouter`), and `GROQ_MODELS` /
+   `OPENROUTER_MODELS` = comma separated model names. Presets: groq uses
+   https://api.groq.com/openai/v1, openrouter uses https://openrouter.ai/api/v1. There is no
+   built-in default model list for them, on purpose (names change; verify with the key first).
+3. A custom provider NAME needs `NAME_BASE_URL`, `NAME_MODELS` and a key in `NAME_API_KEY`
+   (or the variable named in `NAME_KEY_ENV`); pass them as workflow env.
+A provider with no key, no models or no base URL is left out and logged ("provider groq skipped:
+...") with no error. The runner now starts if either a Gemini key or a fully configured extra
+provider exists. Comments show the answering model as `provider/model` (plain name for Gemini) and
+list skipped models the same way.
+
+Groq preset: if `EXTRA_PROVIDERS=groq` and `GROQ_MODELS` is unset, the model is `openai/gpt-oss-120b`
+(verified live on 2026-12-01). Pin the reviewer to a provider with `REVIEWER_MODEL=groq/openai/gpt-oss-120b`
+(prefix = a configured extra provider; any other value keeps its Gemini meaning). Requests send an explicit
+User-Agent, because Groq's CDN rejects urllib's default one with HTTP 403 code 1010.

@@ -43,7 +43,8 @@ import time
 
 from .agent import ModelWorker, RESULT_ACCEPTANCE
 from .modelclient import (GeminiModelClient, GeminiFallbackClient, MockModelClient, DEFAULT_KEY_ENV,
-                          DEFAULT_MODEL_CHAIN, parse_model_list)
+                          DEFAULT_MODEL_CHAIN, parse_model_list, FallbackChain, OpenAICompatClient,
+                          alt_provider_specs)
 from .orchestrator import Orchestrator, OwnershipError
 from .policy import RetryPolicy
 from .verification import VerificationEngine
@@ -116,15 +117,52 @@ def gemini_model_list(cfg, environ):
     return list(DEFAULT_MODEL_CHAIN)
 
 
+def real_provider_available(environ):
+    """True if a Gemini key or at least one fully configured extra provider is in environ."""
+    if (environ.get(DEFAULT_KEY_ENV) or "").strip():
+        return True
+    return bool(alt_provider_specs(environ)[0])
+
+
+def build_pinned_provider_client(ref, environ=None):
+    """'groq/openai/gpt-oss-120b' -> an OpenAICompatClient for that one model when 'groq' is a
+    configured extra provider (EXTRA_PROVIDERS, key present). Returns None when the prefix is not
+    a configured provider, so the caller falls back to the Gemini meaning of the name."""
+    environ = os.environ if environ is None else environ
+    if "/" not in (ref or ""):
+        return None
+    prov, model = ref.split("/", 1)
+    specs, _ = alt_provider_specs(environ)
+    for sp in specs:
+        if sp["provider"].lower() == prov.strip().lower() and model.strip():
+            return OpenAICompatClient(base_url=sp["base_url"], model=model.strip(), provider=sp["provider"],
+                                      api_key=sp["key"], key_env=sp["key_env"])
+    return None
+
+
 def build_client(cfg, environ=None):
     environ = os.environ if environ is None else environ
     has_key = bool((environ.get(DEFAULT_KEY_ENV) or "").strip())
     mode = cfg["model"]
-    if mode == "gemini" or (mode == "auto" and has_key):
-        models = gemini_model_list(cfg, environ)
-        if len(models) == 1:
-            return GeminiModelClient(model=models[0])      # single-model behaviour, unchanged
-        return GeminiFallbackClient(models)
+    specs, skipped = alt_provider_specs(environ)
+    use_gemini = mode == "gemini" or (mode == "auto" and has_key)
+    if use_gemini or (mode == "auto" and specs):
+        models = gemini_model_list(cfg, environ) if use_gemini else []
+        if use_gemini and not specs:
+            if len(models) == 1:
+                return GeminiModelClient(model=models[0])      # single-model behaviour, unchanged
+            return GeminiFallbackClient(models)
+        entries = [{"provider": "gemini", "model": m, "make": (lambda m=m: GeminiModelClient(model=m))}
+                   for m in models]
+        for sp in specs:
+            for m in sp["models"]:
+                entries.append({"provider": sp["provider"], "model": m,
+                                "make": (lambda sp=sp, m=m: OpenAICompatClient(
+                                    base_url=sp["base_url"], model=m, provider=sp["provider"],
+                                    api_key=sp["key"], key_env=sp["key_env"]))})
+        chain = FallbackChain(entries)
+        chain.skipped_providers = skipped
+        return chain
     reply = cfg.get("mock_reply")
     if reply is None:
         base = lambda prompt: json.dumps({"answer": prompt})  # noqa: E731

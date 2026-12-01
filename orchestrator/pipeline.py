@@ -33,7 +33,7 @@ import threading
 import time
 
 from .agent import ModelWorker
-from .modelclient import ModelError, ModelTimeout
+from .modelclient import ModelError, ModelTimeout, model_label
 from .orchestrator import Orchestrator
 from .policy import RetryPolicy
 from .roles import (ROLES, PLANNER, WORKER, REVIEWER, REVIEWER_REPAIR, REVIEW_PATHS, HARD_MAX_STEPS,
@@ -201,9 +201,11 @@ class Pipeline:
             if role.name != "reviewer" and isinstance(outv, str):
                 outv = normalize_answer(outv)
             full = r.get("output") or {}
-            res.update(model_used=full.get("model_used"), fallbacks=full.get("fallbacks"),
+            res.update(model_used=full.get("model_used"), provider_used=full.get("provider_used"), fallbacks=full.get("fallbacks"),
                        parsed=full.get("parsed"), raw_text=full.get("raw_text"))
             mu = full.get("model_used")
+            if mu:
+                mu = model_label(full.get("provider_used"), mu)
             if mu and mu not in self.out["models_used"]:
                 self.out["models_used"].append(mu)
             for fb in full.get("fallbacks") or []:
@@ -277,8 +279,12 @@ class Pipeline:
                       "reasons": ["%s: %s (quote: %s)" % (d["code"], d["reason"], d["quote"])
                                   for d in verdict["defects"]],
                       "note": verdict["note"], "parse_path": path, "verification": rv["verification"],
-                      "model_used": rv.get("model_used"), "raw_reply": (rv.get("raw_text") or "")[:600]}
+                      "model_used": (model_label(rv.get("provider_used"), rv.get("model_used"))
+                                     if rv.get("model_used") else None),
+                      "raw_reply": (rv.get("raw_text") or "")[:600]}
             out["reviews"].append(review)
+            if review["model_used"] and review["model_used"] not in out["models_used"]:
+                out["models_used"].append(review["model_used"])
             if verdict["verdict"] == "accept":
                 out["status"] = "completed"
                 out["answer"] = final

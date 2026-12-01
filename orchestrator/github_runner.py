@@ -50,10 +50,10 @@ import urllib.parse
 import urllib.request
 
 from .agent import RESULT_ACCEPTANCE  # noqa: F401  (documented result contract)
-from .modelclient import DEFAULT_KEY_ENV
+from .modelclient import DEFAULT_KEY_ENV, model_label
 from .pipeline import Pipeline
 from .roles import REVIEW_PATHS
-from .service import Service, build_client, load_config, ConfigError
+from .service import Service, build_client, build_pinned_provider_client, load_config, ConfigError, real_provider_available
 from .submit import submit as submit_task
 
 MARKER_RE = re.compile(r"<!--\s*orchestrator-result:v1\s+issue=(\d+)\s+status=(completed|failed)"
@@ -181,9 +181,10 @@ def settings(env):
     if not re.match(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", repo):
         raise RunnerConfigError("GITHUB_REPOSITORY must look like owner/name, got %r" % repo)
     allow_mock = env.get("ALLOW_MOCK") == "1"
-    if not allow_mock and not (env.get(DEFAULT_KEY_ENV) or "").strip():
+    if not allow_mock and not real_provider_available(env):
         raise RunnerConfigError("%s is not set. Refusing to run: without it the system would "
-                                "answer with the mock model. Add it as a repository secret."
+                                "answer with the mock model. Add it as a repository secret (or configure an "
+                                "extra provider: EXTRA_PROVIDERS, <NAME>_MODELS and its key)."
                                 % DEFAULT_KEY_ENV)
     authors = [a.strip().lower() for a in (env.get("ALLOWED_ISSUE_AUTHORS") or "").split(",") if a.strip()]
     return {
@@ -317,12 +318,13 @@ def _answer_text(answer):
 
 
 def _fallback_text(fbs):
-    return "; ".join("`%s` skipped (%s)" % (f.get("model"), f.get("kind")) for f in fbs or [])
+    return "; ".join("`%s` skipped (%s)" % (model_label(f.get("provider"), f.get("model")), f.get("kind"))
+                     for f in fbs or [])
 
 
 def completed_comment(number, result, model_name):
     out = result.get("output") or {}
-    used = "%s" % (out.get("model_used") or model_name)
+    used = model_label(out.get("provider_used"), out.get("model_used")) if out.get("model_used") else model_name
     note = " (fell back: %s)" % _fallback_text(out["fallbacks"]) if out.get("fallbacks") else ""
     ver = result.get("verification") or {}
     answer = neutralize(_answer_text(out.get("answer")))
@@ -552,11 +554,15 @@ def _run(env, api, client, out, reviewer_client, claims):
         rev_client = reviewer_client
         if rev_client is None and cfg["reviewer_model"] and client is None:
             try:
-                rev_client = build_client(load_config(dict(sv_cfg, gemini_model=cfg["reviewer_model"])), env)
+                rev_client = build_pinned_provider_client(cfg["reviewer_model"], env)
+                if rev_client is None:
+                    rev_client = build_client(load_config(dict(sv_cfg, gemini_model=cfg["reviewer_model"])), env)
             except ConfigError as e:
                 out("config error: %s" % e)
                 return 2
         model_name = getattr(svc_client, "model", None) or svc_client.name
+        for sk in getattr(svc_client, "skipped_providers", None) or []:
+            out("provider %s skipped: %s" % (sk["provider"], sk["reason"]))
         queued = {}
         singles = [n for n, _, _ in pending if modes[n] == "single"]
         for number, issue, too_long in pending:
