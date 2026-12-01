@@ -178,7 +178,7 @@ class TestIdempotency(Base):
         api.comments = racing
         self.assertEqual(self.go(api, good()), 0, self.log)
         self.assertEqual(api.posts(), [])
-        self.assertIn("answered concurrently", self.log)
+        self.assertIn("concurrently", self.log)
 
 
 class TestFailurePath(Base):
@@ -460,7 +460,7 @@ class TestEventRunQuiet(Base):
         self.assertEqual(self.go(api, c), 0, self.log)
         self.assertEqual(c.calls, [])
         self.assertEqual(api.posts(), [])
-        self.assertIn("already has a failure comment", self.log)
+        self.assertIn("already has a terminal failure comment", self.log)
 
     def test_two_back_to_back_runs_second_is_a_noop(self):
         api = FakeAPI()

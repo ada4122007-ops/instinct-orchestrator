@@ -16,6 +16,7 @@ Verifiers are registered in the orchestrator's VerificationEngine under the name
 "role:planner", "role:worker" and "role:reviewer" and receive the worker result as
 untrusted input.
 """
+import json
 import re
 
 MAX_STEP_TASK_CHARS = 2000
@@ -67,25 +68,92 @@ def verify_worker(ctx):
     ans, errs = _answer(ctx)
     if errs:
         return False, errs
+    if isinstance(ans, (int, float)) and not isinstance(ans, bool):
+        ans = str(ans)
     if not isinstance(ans, str) or not ans.strip():
-        return False, ["step answer must be a non-empty string"]
+        return False, ["step answer must be a non-empty string or number"]
     if len(ans) > MAX_STEP_OUTPUT_CHARS:
         return False, ["step answer is longer than %d characters" % MAX_STEP_OUTPUT_CHARS]
     return True, ["step answer present"]
 
 
 def verify_reviewer(ctx):
+    """Deliberately lenient. A review is advice, so a malformed one must never fail the
+    pipeline; interpret_review() turns anything unusable into an accept."""
     ans, errs = _answer(ctx)
     if errs:
         return False, errs
-    if not isinstance(ans, dict) or ans.get("verdict") not in ("accept", "reject"):
-        return False, ["review needs a 'verdict' of accept or reject"]
-    reasons = ans.get("reasons", [])
-    if not isinstance(reasons, list) or not all(isinstance(r, str) for r in reasons):
-        return False, ["'reasons' must be a list of strings"]
-    if ans["verdict"] == "reject" and not [r for r in reasons if r.strip()]:
-        return False, ["a rejection must give at least one reason"]
-    return True, ["review is well formed"]
+    return True, ["review received (interpreted by interpret_review)"]
+
+
+REVIEW_DEFECT_CODES = ("wrong_result", "incomplete", "off_topic", "contradicts_request", "unsupported_claim")
+_ACCEPT_RE = re.compile(
+    r"\b(?:would|will|can|could|should|do|does|am\s+going\s+to|i'?ll|i\s+now)\s+(?:now\s+|therefore\s+|just\s+)?accept\b"
+    r"|\bi\s+accept\b|\bis\s+(?:actually\s+|in\s+fact\s+)?correct\b|\bare\s+(?:all\s+)?correct\b"
+    r"|\bno\s+(?:actual\s+|real\s+|further\s+)?(?:defects?|issues?|problems?|errors?)\b|\bon\s+reflection\b|\bon\s+second\s+thought\b",
+    re.I)
+_FORMAT_RE = re.compile(r"\b(json|format(?:ting|ted)?|raw\s+(?:integer|number|text|string)|markdown|bullet(?:s|ed)?|"
+                        r"code\s*block|code\s*fence|whitespace|newline|capitali[sz]ation|wrapped|plain\s+text|"
+                        r"style|layout|punctuation)\b", re.I)
+
+
+def _norm(t):
+    return re.sub(r"\s+", " ", str(t)).strip().casefold()
+
+
+def normalize_answer(text):
+    """Formatting normalisation, applied instead of letting a style objection fail a run."""
+    t = str(text).replace("\r\n", "\n").strip()
+    m = re.match(r"^```[A-Za-z0-9_-]*\n(.*)\n```$", t, re.S)
+    if m:
+        t = m.group(1).strip()
+    t = "\n".join(line.rstrip() for line in t.split("\n"))
+    return re.sub(r"\n{3,}", "\n\n", t)
+
+
+def interpret_review(ans, final):
+    """Reviewer output (untrusted) -> {"verdict", "defects", "note"}.
+
+    A rejection counts only when it carries at least one defect that (1) has a code from
+    REVIEW_DEFECT_CODES, (2) quotes text that really appears in the final answer, (3) gives a
+    reason, (4) is not a formatting complaint, and (5) the message does not contradict itself by
+    also saying it accepts. Anything unparseable, contradictory or unsupported is an accept.
+    """
+    if not isinstance(ans, dict):
+        return {"verdict": "accept", "defects": [], "note": "review was not a structured verdict; treated as accept"}
+    if ans.get("verdict") != "reject":
+        return {"verdict": "accept", "defects": [], "note": ""}
+    raw = ans.get("defects")
+    raw = raw if isinstance(raw, list) else []
+    texts = []
+    for k, v in ans.items():
+        if k != "verdict":
+            texts.append(json.dumps(v) if not isinstance(v, str) else v)
+    if _ACCEPT_RE.search(" ".join(texts)):
+        return {"verdict": "accept", "defects": [],
+                "note": "rejection contradicted itself (it also said it accepts); treated as accept"}
+    nf = _norm(final)
+    kept, dropped = [], []
+    for d in raw:
+        if not isinstance(d, dict):
+            dropped.append("not an object")
+            continue
+        code, quote, reason = d.get("code"), d.get("quote"), d.get("reason")
+        if code not in REVIEW_DEFECT_CODES:
+            dropped.append("unknown defect code %r" % (code,))
+        elif not isinstance(quote, str) or not _norm(quote) or _norm(quote) not in nf:
+            dropped.append("quote is not in the answer")
+        elif not isinstance(reason, str) or not reason.strip():
+            dropped.append("no reason")
+        elif _FORMAT_RE.search(reason):
+            dropped.append("formatting-only objection")
+        else:
+            kept.append({"code": code, "quote": quote.strip()[:300], "reason": reason.strip()[:500]})
+    if not kept:
+        return {"verdict": "accept", "defects": [],
+                "note": "rejection had no specific checkable defect (%s); treated as accept"
+                        % ("; ".join(dropped) or "no defects given")}
+    return {"verdict": "reject", "defects": kept, "note": ""}
 
 
 class Role:
@@ -117,10 +185,15 @@ WORKER = Role(
 
 REVIEWER = Role(
     "reviewer",
-    "You are the reviewer. Check whether the FINAL ANSWER fully and correctly answers the ORIGINAL "
-    "REQUEST. Reject it only for a real problem (wrong, incomplete, or off-topic) and say exactly what "
-    "must change. Accept it otherwise.",
-    'Reply as a JSON object {"answer": {"verdict": "accept" or "reject", "reasons": ["..."]}} and nothing else.',
+    "You are the reviewer. Check whether the FINAL ANSWER is correct and complete for the ORIGINAL "
+    "REQUEST. Default to accept. Reject ONLY for a concrete, checkable defect: wrong result, missing "
+    "part, off-topic, contradicts the request, or an unsupported claim. For each defect copy the exact "
+    "offending text from the FINAL ANSWER as the quote. Do NOT reject for formatting, style, wording, "
+    "JSON-versus-plain-text, or anything you cannot quote. Decide once; do not change your mind inside the reply.",
+    'Reply as a JSON object. To accept: {"answer": {"verdict": "accept"}}. To reject: {"answer": {"verdict": '
+    '"reject", "defects": [{"code": "wrong_result|incomplete|off_topic|contradicts_request|unsupported_claim", '
+    '"quote": "<exact text from the FINAL ANSWER>", "reason": "<what is wrong and what it should be>"}]}} '
+    'and nothing else.',
     verify_reviewer)
 
 ROLES = {r.name: r for r in (PLANNER, WORKER, REVIEWER)}

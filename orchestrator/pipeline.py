@@ -36,7 +36,8 @@ from .agent import ModelWorker
 from .modelclient import ModelError, ModelTimeout
 from .orchestrator import Orchestrator
 from .policy import RetryPolicy
-from .roles import ROLES, PLANNER, WORKER, REVIEWER, HARD_MAX_STEPS, register_all
+from .roles import (ROLES, PLANNER, WORKER, REVIEWER, HARD_MAX_STEPS, register_all, interpret_review,
+                    normalize_answer)
 from .verification import VerificationEngine
 from .workers import ThreadRunner
 
@@ -49,30 +50,38 @@ class LimitExceeded(Exception):
         self.what = what
 
 
-class CountingClient:
-    """Wraps a ModelClient: counts every call and enforces the call and time caps."""
+class Budget:
+    """Shared by every client in one pipeline run: total call count, call cap, deadline."""
 
-    def __init__(self, inner, max_calls, deadline, clock=time.monotonic):
-        self.inner = inner
-        self.name = inner.name
-        self.model = getattr(inner, "model", None)
+    def __init__(self, max_calls, deadline, clock):
         self.max_calls = max_calls
         self.deadline = deadline
         self.clock = clock
         self.calls = 0
         self.cap_hit = None
-        self._lock = threading.Lock()
+        self.lock = threading.Lock()
+
+
+class CountingClient:
+    """Wraps a ModelClient: counts every call against the shared Budget."""
+
+    def __init__(self, inner, budget):
+        self.inner = inner
+        self.name = inner.name
+        self.model = getattr(inner, "model", None)
+        self.budget = budget
 
     def generate(self, prompt, *, timeout=None):
-        with self._lock:
-            if self.calls >= self.max_calls:
-                self.cap_hit = "model_calls"
-                raise ModelError("model call cap of %d reached" % self.max_calls, kind="permanent")
-            remaining = self.deadline - self.clock()
+        b = self.budget
+        with b.lock:
+            if b.calls >= b.max_calls:
+                b.cap_hit = "model_calls"
+                raise ModelError("model call cap of %d reached" % b.max_calls, kind="permanent")
+            remaining = b.deadline - b.clock()
             if remaining <= 0:
-                self.cap_hit = "time"
+                b.cap_hit = "time"
                 raise ModelError("pipeline time limit reached", kind="permanent")
-            self.calls += 1
+            b.calls += 1
         budget = remaining if timeout is None else min(timeout, remaining)
         return self.inner.generate(prompt, timeout=max(0.1, budget))
 
@@ -83,13 +92,14 @@ def _clip(text, n=MAX_CONTEXT_CHARS):
 
 
 class Pipeline:
-    def __init__(self, client, *, max_steps=5, max_seconds=300.0, max_calls=16, step_timeout=60.0,
+    def __init__(self, client, *, reviewer_client=None, max_steps=5, max_seconds=300.0, max_calls=16, step_timeout=60.0,
                  max_attempts=2, retry_base=0.5, clock=time.monotonic):
         if not 1 <= int(max_steps) <= HARD_MAX_STEPS:
             raise ValueError("max_steps must be between 1 and %d" % HARD_MAX_STEPS)
         if max_seconds <= 0 or max_calls < 1 or step_timeout <= 0 or max_attempts < 1:
             raise ValueError("limits must be positive")
         self.client = client
+        self.reviewer_client = reviewer_client
         self.max_steps = int(max_steps)
         self.max_seconds = float(max_seconds)
         self.max_calls = int(max_calls)
@@ -102,7 +112,8 @@ class Pipeline:
     def run(self, request):
         started = self.clock()
         self.deadline = started + self.max_seconds
-        self.counting = CountingClient(self.client, self.max_calls, self.deadline, self.clock)
+        self.budget = Budget(self.max_calls, self.deadline, self.clock)
+        self.counting = self.budget
         self.out = {"status": "failed", "mode": "pipeline", "answer": None, "plan": [], "steps": [],
                     "planner": None, "reviews": [], "model_calls": 0, "seconds": 0.0,
                     "failure_kind": None, "failed_stage": None, "error": None}
@@ -126,7 +137,7 @@ class Pipeline:
         return self._finish(started)
 
     def _finish(self, started):
-        self.out["model_calls"] = self.counting.calls
+        self.out["model_calls"] = self.budget.calls
         self.out["seconds"] = round(self.clock() - started, 2)
         return self.out
 
@@ -146,7 +157,11 @@ class Pipeline:
             verification=engine)
         self.orch.start()
         self.orch.register_worker("agent-0", capabilities=["llm"], max_concurrency=1,
-                                  runner=ThreadRunner(ModelWorker(self.counting)))
+                                  runner=ThreadRunner(ModelWorker(CountingClient(self.client, self.budget))))
+        if self.reviewer_client is not None:
+            self.orch.register_worker("agent-review", capabilities=["review"], max_concurrency=1,
+                                      runner=ThreadRunner(ModelWorker(
+                                          CountingClient(self.reviewer_client, self.budget))))
 
     # ------------------------------------------------------------------
     def _call(self, task_id, role, body, extra=None):
@@ -157,7 +172,8 @@ class Pipeline:
         payload = {"prompt": role.prompt(body), "role": role.name}
         payload.update(extra or {})
         t0 = self.clock()
-        self.orch.submit(payload, task_id=task_id, requires=["llm"],
+        needs = ["review"] if (role is REVIEWER and self.reviewer_client is not None) else ["llm"]
+        self.orch.submit(payload, task_id=task_id, requires=needs,
                          acceptance={"verifier": "callable", "name": role.verifier_name},
                          attempt_timeout=min(self.step_timeout, remaining),
                          max_attempts=self.max_attempts)
@@ -174,15 +190,20 @@ class Pipeline:
         if row["status"] == "completed":
             r = json.loads(row["result"])
             v = r.get("verification") or {}
-            res.update(status="completed", output=(r.get("output") or {}).get("answer"),
+            outv = (r.get("output") or {}).get("answer")
+            if isinstance(outv, (int, float)) and not isinstance(outv, bool):
+                outv = str(outv)
+            if role is not REVIEWER and isinstance(outv, str):
+                outv = normalize_answer(outv)
+            res.update(status="completed", output=outv,
                        verification={"verifier": v.get("verifier"), "passed": bool(v.get("passed")),
                                      "reasons": v.get("reasons")})
         else:
             meta = self.orch.store.get_task(task_id) or {}
             kind = meta.get("last_failure_kind") or "retryable"
-            if self.counting.cap_hit:
-                raise LimitExceeded(self.counting.cap_hit, "the %s cap stopped %s"
-                                    % ("model call" if self.counting.cap_hit == "model_calls" else "time",
+            if self.budget.cap_hit:
+                raise LimitExceeded(self.budget.cap_hit, "the %s cap stopped %s"
+                                    % ("model call" if self.budget.cap_hit == "model_calls" else "time",
                                        task_id))
             res.update(status="failed", failure_kind=kind, error=row["error"],
                        verification={"verifier": role.verifier_name, "passed": False,
@@ -226,15 +247,20 @@ class Pipeline:
             done.append({"id": step["id"], "output": r["output"]})
         # 3. assemble: the last step is the final answer
         final = done[-1]["output"]
-        # 4. reviewer, at most one rejection retried
+        # 4. reviewer: a rejection counts only with a specific, checkable defect; one retry
         for round_no in (1, 2):
             rv = self._call("review-%d" % round_no, REVIEWER, self._review_body(request, plan, done, final))
-            if rv["status"] != "completed":
+            if rv["status"] == "completed":
+                verdict = interpret_review(rv["output"], final)
+            elif rv["failure_kind"] in ("malformed_output", "verification_failed", "invalid_input"):
+                verdict = {"verdict": "accept", "defects": [],
+                           "note": "reviewer output was unusable (%s); treated as accept" % rv["failure_kind"]}
+            else:
                 return self._fail("reviewer", rv["failure_kind"], rv["error"])
-            verdict = rv["output"]
-            review = {"round": round_no, "verdict": verdict["verdict"],
-                      "reasons": [x for x in verdict.get("reasons", []) if x.strip()],
-                      "verification": rv["verification"]}
+            review = {"round": round_no, "verdict": verdict["verdict"], "defects": verdict["defects"],
+                      "reasons": ["%s: %s (quote: %s)" % (d["code"], d["reason"], d["quote"])
+                                  for d in verdict["defects"]],
+                      "note": verdict["note"], "verification": rv["verification"]}
             out["reviews"].append(review)
             if verdict["verdict"] == "accept":
                 out["status"] = "completed"

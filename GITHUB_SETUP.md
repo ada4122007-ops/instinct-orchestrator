@@ -41,3 +41,17 @@ which is enough because every run processes all open task issues. Watch Settings
 ## Only verifiable on a real GitHub run
 The workflow YAML (syntax, permissions, secret injection, Python 3.12 on ubuntu-24.04), real GitHub
 API responses, the cron actually firing (it can be delayed or dropped under load), and the billing numbers.
+
+## Stage 6 settings
+
+- `ISSUE_MAX_RUNS` (default 3): how many times one issue may be attempted across runs when the
+  failure is temporary (kinds `retryable`, `timeout`, and aliases). Each failed attempt posts a
+  comment with `class=retryable attempt=N` and the next scheduled run retries it. After the last
+  attempt the comment is `class=terminal` and the issue is left alone. Terminal kinds
+  (`permanent`, `verification_failed`, `malformed_output`, `limit_exceeded`, `review_rejected`,
+  `invalid_input`) stop at the first attempt. Old markers without a class count as terminal.
+- `REVIEWER_MODEL` (optional): Gemini model name used only for the pipeline reviewer. Add it to the
+  workflow `env:` block to use a stronger model for review than for steps (`GEMINI_MODEL`).
+- The reviewer's rejection only counts if it names a defect code, quotes text that really appears in
+  the answer, and gives a non-formatting reason, and does not contradict itself. Otherwise it is
+  treated as accept.

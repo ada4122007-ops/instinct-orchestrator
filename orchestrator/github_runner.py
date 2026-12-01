@@ -54,7 +54,11 @@ from .pipeline import Pipeline
 from .service import Service, build_client, load_config, ConfigError
 from .submit import submit as submit_task
 
-MARKER_RE = re.compile(r"<!--\s*orchestrator-result:v1\s+issue=(\d+)\s+status=(completed|failed)\s*-->")
+MARKER_RE = re.compile(r"<!--\s*orchestrator-result:v1\s+issue=(\d+)\s+status=(completed|failed)"
+                       r"(?:\s+class=(retryable|terminal))?(?:\s+attempt=(\d+))?\s*-->")
+# failure kinds a later run may succeed on. Everything else is terminal at once.
+RETRYABLE_KINDS = frozenset(("retryable", "timeout", "api_error", "unreachable", "rate_limited",
+                             "lease_expired", "worker_unavailable"))
 TRUSTED_ASSOCIATIONS = ("OWNER", "MEMBER", "COLLABORATOR")
 MAX_COMMENT_CHARS = 60000
 MAX_BODY_CHARS = 20000
@@ -175,6 +179,8 @@ def settings(env):
     return {
         "token": token, "repo": repo, "allow_mock": allow_mock,
         "label": (env.get("TASK_LABEL") or "task").strip(),
+        "max_runs": _int_env(env, "ISSUE_MAX_RUNS", 3, 1, 20),
+        "reviewer_model": (env.get("REVIEWER_MODEL") or "").strip(),
         "pipeline_labels": [l.strip() for l in (env.get("PIPELINE_LABELS") or "pipeline,deep").split(",")
                             if l.strip()],
         "pipeline_max_steps": _int_env(env, "PIPELINE_MAX_STEPS", 5, 1, 8),
@@ -194,8 +200,36 @@ def neutralize(text):
     return str(text).replace("@", "@\u200b")
 
 
-def marker(number, status):
-    return "<!-- orchestrator-result:v1 issue=%d status=%s -->" % (number, status)
+def marker(number, status, cls=None, attempt=None):
+    extra = ""
+    if cls:
+        extra += " class=%s" % cls
+    if attempt:
+        extra += " attempt=%d" % attempt
+    return "<!-- orchestrator-result:v1 issue=%d status=%s%s -->" % (number, status, extra)
+
+
+def scan_markers(comments, number):
+    """-> (completed, terminal, failures). A legacy failed marker (no class) is terminal.
+    `failures` is the highest attempt number recorded by retryable failure comments."""
+    completed = terminal = False
+    failures = 0
+    for c in comments:
+        for m in MARKER_RE.finditer((c or {}).get("body") or ""):
+            if int(m.group(1)) != number:
+                continue
+            if m.group(2) == "completed":
+                completed = True
+            elif m.group(3) == "retryable":
+                failures = max(failures, int(m.group(4) or 1))
+            else:
+                terminal = True
+                failures = max(failures, int(m.group(4) or 1))
+    return completed, terminal, failures
+
+
+def is_retryable(result):
+    return (result.get("failure_kind") or "") in RETRYABLE_KINDS
 
 
 def find_marker(comments, number):
@@ -242,15 +276,29 @@ def completed_comment(number, result, model_name):
         % (model_name, ver.get("verifier"), result.get("attempts"), number)])
 
 
-def failed_comment(number, result):
+def _failure_header(result, cls, attempt, max_runs):
+    if cls == "retryable":
+        return ["**Temporary failure** (attempt %d of %d). This is a retryable error, so the next "
+                "scheduled run will try this issue again automatically." % (attempt, max_runs), ""]
+    if is_retryable(result):
+        return ["**Gave up after %d of %d attempts.** The error was temporary each time, but it kept "
+                "happening." % (attempt, max_runs), ""]
+    return ["**Terminal failure** (attempt %d). This kind of failure will not be retried automatically."
+            % attempt, ""]
+
+
+def _failure_footer(cls):
+    if cls == "retryable":
+        return ["", "This issue stays open and will be retried. Nothing to do."]
+    return ["", "This issue stays open. Delete this comment to make the next run try again."]
+
+
+def failed_comment(number, result, cls="terminal", attempt=1, max_runs=1):
     err = neutralize(result.get("error") or "no error detail")[:2000]
-    return "\n".join([
-        marker(number, "failed"),
-        "**Could not produce a verified answer.**", "",
-        "- failure_kind: `%s`" % result.get("failure_kind"),
-        "- attempts: %s" % result.get("attempts"),
-        "- error: %s" % err, "",
-        "This issue stays open. Delete this comment to make the next run try again."])
+    return "\n".join([marker(number, "failed", cls, attempt)] + _failure_header(result, cls, attempt, max_runs) + [
+        "- failure_kind: `%s` (%s)" % (result.get("failure_kind"), cls),
+        "- attempts this run: %s" % result.get("attempts"),
+        "- error: %s" % err] + _failure_footer(cls))
 
 
 def _nonempty_answer(ctx):
@@ -292,7 +340,8 @@ def _step_lines(result):
     for rv in result.get("reviews") or []:
         lines.append("- review %d: **%s**%s" % (
             rv.get("round"), rv.get("verdict"),
-            (" (" + neutralize("; ".join(rv.get("reasons") or []))[:300] + ")") if rv.get("reasons") else ""))
+            (" (" + neutralize("; ".join(rv.get("reasons") or []))[:400] + ")") if rv.get("reasons") else
+            (" (" + neutralize(rv.get("note") or "")[:300] + ")") if rv.get("note") else ""))
     return lines
 
 
@@ -307,19 +356,17 @@ def pipeline_completed_comment(number, result, model_name):
         "model `%s` · model calls %s · %.1fs" % (model_name, result.get("model_calls"), result.get("seconds") or 0)])
 
 
-def pipeline_failed_comment(number, result):
+def pipeline_failed_comment(number, result, cls="terminal", attempt=1, max_runs=1):
     err = neutralize(result.get("error") or "no error detail")[:2000]
-    return "\n".join([
-        marker(number, "failed"),
-        "**Could not produce a verified answer.** (mode: pipeline)", "",
-        "- failure_kind: `%s`" % result.get("failure_kind"),
+    return "\n".join([marker(number, "failed", cls, attempt)] + _failure_header(result, cls, attempt, max_runs) + [
+        "Mode: pipeline",
+        "- failure_kind: `%s` (%s)" % (result.get("failure_kind"), cls),
         "- failed at: `%s`" % result.get("failed_stage"),
         "- model calls: %s, seconds: %s" % (result.get("model_calls"), result.get("seconds")),
-        "- error: %s" % err, "", "Steps taken:"] + (_step_lines(result) or ["- (none)"]) + [
-        "", "This issue stays open. Delete this comment to make the next run try again."])
+        "- error: %s" % err, "", "Steps taken:"] + (_step_lines(result) or ["- (none)"]) + _failure_footer(cls))
 
 
-def run(env=None, api=None, client=None, out=print):
+def run(env=None, api=None, client=None, out=print, reviewer_client=None):
     """Returns the process exit code. `api` and `client` are injectable for tests."""
     env = dict(os.environ if env is None else env)
     try:
@@ -337,6 +384,7 @@ def run(env=None, api=None, client=None, out=print):
 
     pending = []        # (number, issue)
     modes = {}
+    prior = {}
     for issue in issues:
         if len(pending) >= cfg["max_issues"]:
             break
@@ -347,11 +395,12 @@ def run(env=None, api=None, client=None, out=print):
             out("issue #%d: skipped, author not allowed" % number)
             continue
         try:
-            state = find_marker(api.comments(number), number)
+            completed, terminal, failures = scan_markers(api.comments(number), number)
         except GitHubError as e:
             out("issue #%d: cannot read comments: %s" % (number, e))
             errors += 1
             continue
+        state = "completed" if completed else "failed" if (terminal or failures >= cfg["max_runs"]) else None
         if state == "completed":
             out("issue #%d: already answered; closing it" % number)
             try:
@@ -361,11 +410,14 @@ def run(env=None, api=None, client=None, out=print):
                 errors += 1
             continue
         if state == "failed":
-            out("issue #%d: already has a failure comment, skipped" % number)
+            out("issue #%d: already has a terminal failure comment, skipped" % number)
             continue
+        if failures:
+            out("issue #%d: retrying after %d temporary failure(s)" % (number, failures))
         body = issue.get("body") or ""
         pending.append((number, issue, len(body) > MAX_BODY_CHARS))
         modes[number] = issue_mode(issue, cfg)
+        prior[number] = failures
 
     if not pending:
         out("nothing to do")
@@ -390,6 +442,13 @@ def run(env=None, api=None, client=None, out=print):
             out("config error: %s" % e)
             return 2
         svc.extra_verifiers["nonempty_answer"] = _nonempty_answer
+        rev_client = reviewer_client
+        if rev_client is None and cfg["reviewer_model"] and client is None:
+            try:
+                rev_client = build_client(load_config(dict(sv_cfg, gemini_model=cfg["reviewer_model"])), env)
+            except ConfigError as e:
+                out("config error: %s" % e)
+                return 2
         model_name = getattr(svc_client, "model", None) or svc_client.name
         queued = {}
         singles = [n for n, _, _ in pending if modes[n] == "single"]
@@ -417,7 +476,7 @@ def run(env=None, api=None, client=None, out=print):
                 if remaining < 10:
                     out("issue #%d: not run this run, out of time (left untouched, will retry next run)" % number)
                     continue
-                result = Pipeline(svc_client, max_steps=cfg["pipeline_max_steps"],
+                result = Pipeline(svc_client, reviewer_client=rev_client, max_steps=cfg["pipeline_max_steps"],
                                   max_calls=cfg["pipeline_max_calls"],
                                   max_seconds=min(cfg["pipeline_max_seconds"], remaining),
                                   step_timeout=float(cfg["issue_timeout"]),
@@ -431,18 +490,19 @@ def run(env=None, api=None, client=None, out=print):
                     continue
                 with open(path) as f:
                     result = json.load(f)
-            errors += _publish(api, number, result, model_name, out)
+            errors += _publish(api, number, result, model_name, out, prior[number], cfg["max_runs"])
     finally:
         shutil.rmtree(base, ignore_errors=True)
     return 1 if errors else 0
 
 
-def _publish(api, number, result, model_name, out):
+def _publish(api, number, result, model_name, out, prior=0, max_runs=1):
     """Post the comment, then close if verified. Returns number of errors (0 or 1)."""
     try:
-        # re-check right before writing: never double-post
-        if find_marker(api.comments(number), number):
-            out("issue #%d: answered concurrently, nothing posted" % number)
+        # re-check right before writing: never double-post, never double-count an attempt
+        completed, terminal, failures = scan_markers(api.comments(number), number)
+        if completed or terminal or failures != prior:
+            out("issue #%d: answered or updated concurrently, nothing posted" % number)
             return 0
         piped = result.get("mode") == "pipeline"
         if result.get("status") == "completed":
@@ -451,9 +511,12 @@ def _publish(api, number, result, model_name, out):
             api.close_issue(number)
             out("issue #%d: verified answer posted, closed" % number)
         else:
-            api.post_comment(number, (pipeline_failed_comment if piped else failed_comment)(number, result))
-            out("issue #%d: FAILED (%s), failure comment posted, left open"
-                % (number, result.get("failure_kind")))
+            attempt = prior + 1
+            cls = "retryable" if (is_retryable(result) and attempt < max_runs) else "terminal"
+            api.post_comment(number, (pipeline_failed_comment if piped else failed_comment)(
+                number, result, cls, attempt, max_runs))
+            out("issue #%d: FAILED (%s, %s, attempt %d of %d), failure comment posted, left open"
+                % (number, result.get("failure_kind"), cls, attempt, max_runs))
         return 0
     except GitHubError as e:
         out("issue #%d: GitHub error while publishing: %s" % (number, e))

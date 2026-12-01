@@ -24,8 +24,13 @@ def accept():
     return json.dumps({"answer": {"verdict": "accept", "reasons": []}})
 
 
-def reject(*reasons):
-    return json.dumps({"answer": {"verdict": "reject", "reasons": list(reasons)}})
+def accept_v():
+    return json.dumps({"answer": {"verdict": "accept"}})
+
+
+def reject(quote, reason="the value is wrong", code="wrong_result"):
+    return json.dumps({"answer": {"verdict": "reject",
+                                  "defects": [{"code": code, "quote": quote, "reason": reason}]}})
 
 
 def P(client, **kw):
@@ -91,20 +96,22 @@ class TestPipeline(unittest.TestCase):
         self.assertEqual(r["steps"][0]["attempts"], 2)
         self.assertEqual(r["model_calls"], 4)
 
-    def test_reviewer_rejects_once_then_accepts(self):
-        c = MockModelClient(plan("a", "b"), w("one"), w("draft"), reject("too short"),
+    def test_reviewer_rejects_once_with_real_defect_then_accepts(self):
+        c = MockModelClient(plan("a", "b"), w("one"), w("draft answer"), reject("draft answer", "too vague"),
                             w("better"), accept())
         r = P(c).run("x")
         self.assertEqual(r["status"], "completed", r)
         self.assertEqual(r["answer"], "better")
         self.assertEqual([v["verdict"] for v in r["reviews"]], ["reject", "accept"])
         self.assertEqual(r["model_calls"], 6)
-        self.assertIn("too short", c.calls[4]["prompt"])      # retry saw the reasons
+        self.assertIn("too vague", c.calls[4]["prompt"])      # retry saw the defect
         self.assertEqual(len(r["steps"]), 3)
         self.assertIn("retry after review", r["steps"][2]["id"])
+        self.assertEqual(r["reviews"][0]["defects"][0]["code"], "wrong_result")
 
-    def test_reviewer_rejects_twice(self):
-        c = MockModelClient(plan("a"), w("draft"), reject("wrong"), w("again"), reject("still wrong"))
+    def test_reviewer_rejects_twice_with_real_defects(self):
+        c = MockModelClient(plan("a"), w("draft"), reject("draft", "wrong"), w("again"),
+                            reject("again", "still wrong"))
         r = P(c).run("x")
         self.assertEqual(r["status"], "failed")
         self.assertEqual(r["failure_kind"], "review_rejected")
@@ -113,16 +120,74 @@ class TestPipeline(unittest.TestCase):
         self.assertEqual(len(r["reviews"]), 2)
         self.assertIn("still wrong", r["error"])
 
-    def test_reviewer_malformed_fails(self):
-        bad = json.dumps({"answer": {"verdict": "maybe"}})
-        r = P(MockModelClient(plan("a"), w("d"), bad, bad), max_attempts=2).run("x")
+    def test_issue2_correct_steps_self_contradicting_reviewer_is_accepted(self):
+        """Exact fault: steps were right (391, 551, 942); the reviewer rejected, said it would
+        accept in the same message, then complained about a raw integer instead of JSON."""
+        contradict = json.dumps({"answer": {"verdict": "reject", "defects": [
+            {"code": "wrong_result", "quote": "942", "reason": "942 is wrong. Actually, on reflection I would accept it."}]}})
+        fmt = json.dumps({"answer": {"verdict": "reject", "defects": [
+            {"code": "contradicts_request", "quote": "942", "reason": "The answer is a raw integer rather than JSON."}]}})
+        for rv in (contradict, fmt):
+            c = MockModelClient(plan("17*23", "29*19", "391+551"), w("391"), w("551"), w("942"), rv)
+            r = P(c).run("Compute 17*23, 29*19 and their sum")
+            self.assertEqual(r["status"], "completed", r)
+            self.assertEqual(r["answer"], "942")
+            self.assertEqual(r["model_calls"], 5)             # no re-run of the step
+            self.assertEqual(r["reviews"][0]["verdict"], "accept")
+            self.assertTrue(r["reviews"][0]["note"])
+
+    def test_rejection_without_quote_in_answer_is_accepted(self):
+        c = MockModelClient(plan("a"), w("942"), reject("a sentence that is not in the answer"))
+        r = P(c).run("x")
+        self.assertEqual(r["status"], "completed")
+        self.assertIn("treated as accept", r["reviews"][0]["note"])
+
+    def test_unknown_defect_code_and_empty_defects_are_accepted(self):
+        for rv in (reject("942", "bad", code="style"),
+                   json.dumps({"answer": {"verdict": "reject", "defects": []}}),
+                   json.dumps({"answer": {"verdict": "reject", "reasons": ["no"]}})):
+            r = P(MockModelClient(plan("a"), w("942"), rv)).run("x")
+            self.assertEqual(r["status"], "completed", rv)
+
+    def test_unparseable_reviewer_output_is_accepted(self):
+        for bad in ("not json at all", json.dumps({"answer": "maybe"}), json.dumps({"answer": {"verdict": "maybe"}})):
+            r = P(MockModelClient(plan("a"), w("good"), bad, bad), max_attempts=2).run("x")
+            self.assertEqual(r["status"], "completed", (bad, r))
+            self.assertEqual(r["answer"], "good")
+
+    def test_reviewer_api_failure_is_not_silently_accepted(self):
+        c = MockModelClient(plan("a"), w("good"), ModelAuthError("bad key"))
+        r = P(c).run("x")
         self.assertEqual(r["status"], "failed")
         self.assertEqual(r["failed_stage"], "reviewer")
 
-    def test_reject_without_reason_is_invalid(self):
-        bad = json.dumps({"answer": {"verdict": "reject", "reasons": []}})
-        r = P(MockModelClient(plan("a"), w("d"), bad, bad), max_attempts=2).run("x")
-        self.assertEqual(r["failed_stage"], "reviewer")
+    def test_formatting_is_normalized_not_rejected(self):
+        c = MockModelClient(plan("a"), w("```\n942   \n```"), accept())
+        r = P(c).run("x")
+        self.assertEqual(r["answer"], "942")
+
+    def test_numeric_step_answer_accepted(self):
+        c = MockModelClient(plan("a"), json.dumps({"answer": 942}), accept())
+        r = P(c).run("x")
+        self.assertEqual(r["status"], "completed", r)
+        self.assertEqual(r["answer"], "942")
+
+    def test_separate_reviewer_client(self):
+        main = MockModelClient(plan("a", "b"), w("one"), w("two"))
+        rev = MockModelClient(accept())
+        r = P(main, reviewer_client=rev).run("x")
+        self.assertEqual(r["status"], "completed", r)
+        self.assertEqual(len(main.calls), 3)
+        self.assertEqual(len(rev.calls), 1)
+        self.assertIn("ROLE: reviewer", rev.calls[0]["prompt"])
+        self.assertEqual(r["model_calls"], 4)                  # one shared budget
+
+    def test_separate_reviewer_counts_against_call_cap(self):
+        main = MockModelClient(plan("a"), w("one"))
+        rev = MockModelClient(accept())
+        r = P(main, reviewer_client=rev, max_calls=2).run("x")
+        self.assertEqual(r["failure_kind"], "limit_exceeded")
+        self.assertEqual(rev.calls, [])
 
     def test_step_cap_enforced(self):
         c = MockModelClient(plan("1", "2", "3", "4"), plan("1", "2", "3", "4"))
@@ -232,7 +297,7 @@ class TestRunnerModes(unittest.TestCase):
         self.assertEqual(self.go(api, c), 0, self.log)
         body = api.comments_by[4][0]["body"]
         self.assertIn("status=failed", body)
-        self.assertIn("failure_kind: `permanent`", body)
+        self.assertIn("failure_kind: `permanent` (terminal)", body)
         self.assertIn("failed at: `step:s2`", body)
         self.assertIn("step 1 `s1`", body)
         self.assertIn("verifier `role:worker` passed", body)
@@ -241,10 +306,12 @@ class TestRunnerModes(unittest.TestCase):
     def test_pipeline_rejected_twice_comment(self):
         api = FakeAPI()
         api.add(5, labels=("pipeline",))
-        c = MockModelClient(plan("a"), w("d"), reject("bad"), w("e"), reject("worse"))
+        c = MockModelClient(plan("a"), w("d"), reject("d", "bad"), w("e"), reject("e", "worse"))
         self.assertEqual(self.go(api, c), 0, self.log)
         body = api.comments_by[5][0]["body"]
         self.assertIn("review_rejected", body)
+        self.assertIn("Terminal failure", body)
+        self.assertIn("class=terminal attempt=1", body)
         self.assertIn("review 2: **reject**", body)
         self.assertEqual(api.issues[5]["state"], "open")
 
@@ -272,6 +339,138 @@ class TestRunnerModes(unittest.TestCase):
         self.go(api, c)
         self.assertEqual(c.calls, [])
         self.assertEqual(api.comments_by[9], [])
+
+
+class TestRetries(unittest.TestCase):
+    def go(self, api, client, **kw):
+        lines = []
+        rc = gr.run(env(**kw), api=api, client=client, out=lines.append)
+        self.log = "\n".join(lines)
+        return rc
+
+    def test_503_then_success_across_two_runs_pipeline(self):
+        api = FakeAPI()
+        api.add(2, labels=("pipeline",))
+        down = MockModelClient(ModelAPIError("HTTP 503"), ModelAPIError("HTTP 503"))
+        self.assertEqual(self.go(api, down), 0, self.log)
+        self.assertEqual(len(api.comments_by[2]), 1)
+        b1 = api.comments_by[2][0]["body"]
+        self.assertIn("status=failed class=retryable attempt=1", b1)
+        self.assertIn("Temporary failure", b1)
+        self.assertIn("attempt 1 of 3", b1)
+        self.assertIn("retried", b1)
+        self.assertEqual(api.issues[2]["state"], "open")
+        up = MockModelClient(plan("a"), w("942"), accept())
+        self.assertEqual(self.go(api, up), 0, self.log)
+        self.assertIn("retrying after 1 temporary failure", self.log)
+        self.assertEqual(len(api.comments_by[2]), 2)
+        self.assertIn("status=completed", api.comments_by[2][1]["body"])
+        self.assertEqual(api.issues[2]["state"], "closed")
+        # and a third run does nothing
+        c = MockModelClient()
+        self.go(api, c)
+        self.assertEqual(c.calls, [])
+
+    def test_503_then_success_single_call_path(self):
+        api = FakeAPI()
+        api.add(1)
+        self.assertEqual(self.go(api, MockModelClient(ModelAPIError("503"), ModelAPIError("503"))), 0, self.log)
+        self.assertIn("class=retryable attempt=1", api.comments_by[1][0]["body"])
+        self.assertEqual(api.issues[1]["state"], "open")
+        self.assertEqual(self.go(api, good("42")), 0, self.log)
+        self.assertEqual(api.issues[1]["state"], "closed")
+        self.assertIn("**Answer** (verified)", api.comments_by[1][1]["body"])
+
+    def test_retryable_gives_up_after_max_runs_and_says_so(self):
+        api = FakeAPI()
+        api.add(1, labels=("pipeline",))
+        for _ in range(2):
+            self.go(api, MockModelClient(ModelAPIError("503"), ModelAPIError("503")), ISSUE_MAX_RUNS="2")
+        bodies = [c["body"] for c in api.comments_by[1]]
+        self.assertEqual(len(bodies), 2)
+        self.assertIn("class=retryable attempt=1", bodies[0])
+        self.assertIn("class=terminal attempt=2", bodies[1])
+        self.assertIn("Gave up after 2 of 2 attempts", bodies[1])
+        c = MockModelClient(plan("a"), w("x"), accept())
+        self.go(api, c, ISSUE_MAX_RUNS="2")
+        self.assertEqual(c.calls, [])                      # terminal: no third run
+        self.assertEqual(api.issues[1]["state"], "open")
+
+    def test_terminal_kinds_stop_immediately(self):
+        for script in ([ModelAuthError("bad key")],                     # permanent
+                       ["garbage", "garbage"],                          # planner output unusable
+                       ):
+            api = FakeAPI()
+            api.add(1, labels=("pipeline",))
+            self.go(api, MockModelClient(*script))
+            body = api.comments_by[1][0]["body"]
+            self.assertIn("class=terminal attempt=1", body, script)
+            self.assertIn("Terminal failure", body)
+            self.assertIn("will not be retried", body)
+            c = MockModelClient(plan("a"), w("x"), accept())
+            self.go(api, c)
+            self.assertEqual(c.calls, [])
+
+    def test_limit_exceeded_is_terminal(self):
+        api = FakeAPI()
+        api.add(1, labels=("pipeline",))
+        self.go(api, MockModelClient(plan("a", "b"), w("x"), w("y"), accept()), PIPELINE_MAX_CALLS="2")
+        body = api.comments_by[1][0]["body"]
+        self.assertIn("limit_exceeded", body)
+        self.assertIn("class=terminal", body)
+
+    def test_legacy_failure_marker_is_terminal(self):
+        api = FakeAPI()
+        api.add(1, comments=[gr.marker(1, "failed")])
+        c = good()
+        self.go(api, c)
+        self.assertEqual(c.calls, [])
+
+    def test_retry_attempt_mismatch_is_not_double_posted(self):
+        api = FakeAPI()
+        api.add(1)
+        real = api.comments
+        state = {"n": 0}
+
+        def sneaky(number):
+            state["n"] += 1
+            if state["n"] == 2:        # between listing and publishing someone else records attempt 1
+                api.comments_by[1].append({"body": gr.marker(1, "failed", "retryable", 1)})
+            return real(number)
+        api.comments = sneaky
+        self.go(api, MockModelClient(ModelAPIError("503"), ModelAPIError("503")))
+        self.assertEqual(len(api.comments_by[1]), 1)
+        self.assertIn("concurrently", self.log)
+
+    def test_issue2_end_to_end_through_runner(self):
+        api = FakeAPI()
+        api.add(2, labels=("pipeline",), title="Compute", body="17*23, 29*19, sum")
+        contradict = json.dumps({"answer": {"verdict": "reject", "defects": [
+            {"code": "wrong_result", "quote": "942", "reason": "942 is wrong; I would accept it though."}]}})
+        c = MockModelClient(plan("17*23", "29*19", "sum"), w("391"), w("551"), w("942"), contradict)
+        self.assertEqual(self.go(api, c), 0, self.log)
+        body = api.comments_by[2][0]["body"]
+        self.assertIn("status=completed", body)
+        self.assertIn("942", body)
+        self.assertIn("review 1: **accept**", body)
+        self.assertIn("treated as accept", body)
+        self.assertEqual(api.issues[2]["state"], "closed")
+
+    def test_reviewer_model_setting_uses_separate_client(self):
+        api = FakeAPI()
+        api.add(1, labels=("pipeline",))
+        main = MockModelClient(plan("a"), w("x"))
+        rev = MockModelClient(accept())
+        lines = []
+        gr.run(env(), api=api, client=main, out=lines.append, reviewer_client=rev)
+        self.assertEqual(len(rev.calls), 1)
+        self.assertEqual(len(main.calls), 2)
+        self.assertEqual(api.issues[1]["state"], "closed")
+
+    def test_max_runs_setting_validated_and_defaults(self):
+        self.assertEqual(gr.settings(env())["max_runs"], 3)
+        self.assertEqual(gr.settings(env(ISSUE_MAX_RUNS="5"))["max_runs"], 5)
+        self.assertEqual(gr.settings(env(REVIEWER_MODEL="gemini-x"))["reviewer_model"], "gemini-x")
 
 
 if __name__ == "__main__":
