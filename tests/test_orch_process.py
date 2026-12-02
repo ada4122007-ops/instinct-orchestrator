@@ -58,7 +58,8 @@ class ProcessBase(orch_support.ProcessBase):
 
 class TestProcessSuccess(ProcessBase):
     def test_end_to_end_with_command_verification(self):
-        self.make()
+        # this test drives a spec-declared command verifier, which is now opt-in
+        self.make(allow_spec_command_verifier=True)
         self.worker("sum_worker.py", caps=["math"])
         t = self.orch.submit({"items": [1, 2, 3, 4]}, requires=["math"],
                              acceptance=self.acceptance())
@@ -130,7 +131,7 @@ class TestProcessFailures(ProcessBase):
         self.assertEqual(self.orch.store.get_task(t.task_id)["last_failure_kind"], "worker_crash")
 
     def test_false_success_is_caught_by_independent_verification(self):
-        self.make()
+        self.make(allow_spec_command_verifier=True)
         self.worker("liar_then_honest.py", caps=["x"])
         counter = os.path.join(self.dir, "lies")
         t = self.orch.submit({"items": [4, 5, 6], "counter": counter}, requires=["x"],

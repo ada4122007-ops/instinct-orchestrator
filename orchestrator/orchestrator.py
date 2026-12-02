@@ -234,7 +234,7 @@ class Orchestrator:
                  retry_policy=None, verification=None, quarantine_threshold=3,
                  instance_id=None, workdir=None, poll_interval=0.02,
                  on_progress_stall="record", env_allow=None, keep_artifacts=False,
-                 ownership_ttl=None):
+                 ownership_ttl=None, allow_spec_command_verifier=False):
         if isinstance(max_inflight, bool) or not isinstance(max_inflight, int) or max_inflight < 1:
             raise OrchestratorError("max_inflight must be an int >= 1")
         if on_progress_stall not in ("record", "fail"):
@@ -263,6 +263,9 @@ class Orchestrator:
         self._owner_token = None
         self.retry_policy = retry_policy or policy.RetryPolicy()
         self.verifier = verification or VerificationEngine()
+        self.allow_spec_command_verifier = bool(allow_spec_command_verifier)
+        if allow_spec_command_verifier:
+            self.verifier.allow_spec_command = True
         self.workdir = workdir or tempfile.mkdtemp(prefix="orch-work-")
         os.makedirs(self.workdir, exist_ok=True)
 

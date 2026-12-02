@@ -390,7 +390,7 @@ class TestVerificationTimeouts(unittest.TestCase):
         self.assertEqual(seen, [True])
 
     def test_command_verifier_is_killed_inline_and_lingers_not(self):
-        eng = VerificationEngine(timeout=0.3)
+        eng = VerificationEngine(timeout=0.3, allow_spec_command=True)
         argv = [sys.executable, "-c", "import time; time.sleep(30)"]
         before = {t.ident for t in threading.enumerate() if t.name.startswith("verify-")}
         start = time.monotonic()
