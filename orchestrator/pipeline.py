@@ -121,7 +121,10 @@ class Pipeline:
         self.counting = self.budget
         self.out = {"status": "failed", "mode": "pipeline", "answer": None, "plan": [], "steps": [],
                     "planner": None, "reviews": [], "models_used": [], "fallbacks": [], "model_calls": 0, "seconds": 0.0,
-                    "failure_kind": None, "failed_stage": None, "error": None}
+                    "failure_kind": None, "failed_stage": None, "error": None,
+                    # "completed" means an answer exists. "verified" means something
+                    # checked it: only a reviewer verdict that parsed is a verification.
+                    "verified": False}
         if not isinstance(request, str) or not request.strip():
             self._fail("request", "invalid_input", "request must be a non-empty string")
             return self._finish(started)
@@ -270,9 +273,24 @@ class Pipeline:
             if rv["status"] != "completed":
                 return self._fail("reviewer", rv["failure_kind"], rv["error"])
             if path == "unstructured":
-                verdict = {"verdict": "accept", "defects": [],
-                           "note": "reviewer did not return a structured verdict even after one repair call; "
-                                   "treated as accept (nothing was checked)"}
+                # An unparsable verdict used to count as accept, which made "verified"
+                # mean "a reviewer was asked". Nothing was checked, so the answer is not
+                # verified and must not be published: fail instead of closing the issue.
+                review = {"round": round_no, "verdict": "unverified", "defects": [],
+                          "reasons": ["reviewer did not return a structured verdict even after "
+                                      "one repair call; nothing was checked"],
+                          "note": "unverified: an unparsable reviewer verdict no longer "
+                                  "counts as accept",
+                          "parse_path": path, "verification": rv["verification"],
+                          "model_used": (model_label(rv.get("provider_used"), rv.get("model_used"))
+                                         if rv.get("model_used") else None),
+                          "raw_reply": (rv.get("raw_text") or "")[:600]}
+                out["reviews"].append(review)
+                if review["model_used"] and review["model_used"] not in out["models_used"]:
+                    out["models_used"].append(review["model_used"])
+                return self._fail("reviewer", "review_unverified",
+                                  "reviewer did not return a structured verdict even after one "
+                                  "repair call; the answer is not verified and was not published")
             else:
                 verdict = interpret_review(rv["output"], final)
             review = {"round": round_no, "verdict": verdict["verdict"], "defects": verdict["defects"],
@@ -287,6 +305,7 @@ class Pipeline:
                 out["models_used"].append(review["model_used"])
             if verdict["verdict"] == "accept":
                 out["status"] = "completed"
+                out["verified"] = True
                 out["answer"] = final
                 out["failure_kind"] = out["failed_stage"] = out["error"] = None
                 return

@@ -149,11 +149,16 @@ class TestPipeline(unittest.TestCase):
             r = P(MockModelClient(plan("a"), w("942"), rv)).run("x")
             self.assertEqual(r["status"], "completed", rv)
 
-    def test_unparseable_reviewer_output_is_accepted(self):
+    def test_unparseable_reviewer_output_is_not_accepted(self):
+        # Audit defect 4: this used to publish the answer as verified even though the
+        # reviewer's verdict could not be read. Nothing was checked, so nothing is
+        # published: the pipeline fails and the issue stays open.
         for bad in ("not json at all", json.dumps({"answer": "maybe"}), json.dumps({"answer": {"verdict": "maybe"}})):
             r = P(MockModelClient(plan("a"), w("good"), bad, bad), max_attempts=2).run("x")
-            self.assertEqual(r["status"], "completed", (bad, r))
-            self.assertEqual(r["answer"], "good")
+            self.assertEqual(r["status"], "failed", (bad, r))
+            self.assertEqual(r["failure_kind"], "review_unverified")
+            self.assertIsNone(r.get("answer"))
+            self.assertEqual(r["reviews"][0]["verdict"], "unverified")
 
     def test_reviewer_api_failure_is_not_silently_accepted(self):
         c = MockModelClient(plan("a"), w("good"), ModelAuthError("bad key"))

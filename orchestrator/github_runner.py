@@ -403,7 +403,7 @@ def _step_lines(result):
         lines.append("- review %d: **%s** [verdict parsed: %s]%s" % (
             rv.get("round"), rv.get("verdict"),
             {"first": "first call", "repair": "after repair call",
-             "unstructured": "NOT PARSED, accepted by default"}.get(rv.get("parse_path"), "n/a"),
+             "unstructured": "NOT PARSED, not accepted"}.get(rv.get("parse_path"), "n/a"),
             (" (" + neutralize("; ".join(rv.get("reasons") or []))[:400] + ")") if rv.get("reasons") else
             (" (" + neutralize(rv.get("note") or "")[:300] + ")") if rv.get("note") else ""))
     return lines
@@ -624,6 +624,14 @@ def _publish(api, number, result, model_name, out, prior=0, max_runs=1, cooldown
             out("issue #%d: answered or updated concurrently, nothing posted" % number)
             return 0
         piped = result.get("mode") == "pipeline"
+        # completed is not verified. An answer is only published and the issue only
+        # closed when something checked it: the reviewer's parsed verdict for a
+        # pipeline, or the acceptance verifier's own result for a single call.
+        verified = bool(result.get("verified")) or bool(
+            (result.get("verification") or {}).get("passed"))
+        if result.get("status") == "completed" and not verified:
+            result = dict(result, status="failed", failure_kind="unverified",
+                          error="the answer was produced but nothing verified it")
         if result.get("status") == "completed":
             api.post_comment(number, (pipeline_completed_comment if piped else completed_comment)(
                 number, result, model_name))

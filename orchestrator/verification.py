@@ -257,13 +257,18 @@ class VerificationEngine:
             if name == "schema":
                 return SchemaVerifier(acc.get("required", ()), acc.get("types"))
             if name == "command":
+                # Naming the registered verifier is the trusted path; supplying argv in
+                # the spec is the untrusted one.
+                argv = acc.get("argv")
+                if not argv:
+                    return self.get("command")
                 if not self.allow_spec_command:
                     raise ValueError(
                         "acceptance.verifier='command' with inline argv is refused: a task spec "
                         "may not name the program that verifies it. Register the command "
                         "verifier on the engine (or pass --verifier-command) and refer to it by "
                         "name, or start the orchestrator with allow_spec_command_verifier=True.")
-                return CommandVerifier(acc.get("argv", ()), acc.get("timeout", self.timeout),
+                return CommandVerifier(argv, acc.get("timeout", self.timeout),
                                        acc.get("cwd"))
             if name == "callable":
                 return self.get(acc.get("name"))

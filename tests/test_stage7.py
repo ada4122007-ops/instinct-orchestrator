@@ -225,7 +225,10 @@ class FallbackInRunner(unittest.TestCase):
             return json.dumps({"answer": {"steps": [{"id": "s1", "task": "t"}]}})
         api = FakeAPI()
         api.add(2, labels=("pipeline",))
-        a = MockModelClient(ModelAPIError("503"), default=lambda p: json.dumps({"answer": "x"}))
+        a = MockModelClient(
+            ModelAPIError("503"),
+            default=lambda p: (json.dumps({"answer": {"verdict": "accept", "defects": []}})
+                               if "verdict" in p else json.dumps({"answer": "x"})))
         b = MockModelClient(plan, json.dumps({"answer": "final"}),
                             json.dumps({"answer": {"verdict": "accept"}}), default=OK)
         client = GeminiFallbackClient(["a", "b"], client_factory=lambda m: {"a": a, "b": b}[m])
