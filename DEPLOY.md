@@ -86,3 +86,18 @@ Nothing is lost either way: state is in SQLite and a restart resumes.
     python3 -m orchestrator.status --config PREFIX/config.json      # shows model: gemini
 The key is sent in the `x-goog-api-key` header, never in the URL. Free-tier model availability
 changes; if a model returns 404 set `gemini_model` to one that works.
+
+## 9. A deployment that stays up, at zero cost
+
+`deploy/install.sh` gives you a supervised service on whatever machine you run it on. What
+that machine is decides whether the deployment is permanent:
+
+| where | cost | what it really is | what it needs |
+|---|---|---|---|
+| a machine that is always on (a home box, a spare PC, a phone-hosted Linux) | $0 | a real daemon, restarts on crash, resumes from SQLite | that machine stays on |
+| the Codespace already in use | $0 inside the monthly free hours | a daemon while the Codespace is awake; it sleeps when idle | nothing new |
+| GitHub Actions on a schedule, `exit_when_idle: true` | $0 inside the private-repo minutes | a queue drainer that runs for a few minutes per schedule, not a daemon | state carried between runs (artifact or committed data dir), which is the open design question |
+| a free-tier VM (Oracle Always Free, GCP e2-micro) | $0 | a real daemon | a new account and card verification, which is the owner's decision |
+
+This sandbox is none of those: it restarts, and anything started here stops with it. A
+service started here proves the deployment works, not that it is permanent.

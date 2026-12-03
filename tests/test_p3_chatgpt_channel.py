@@ -100,6 +100,13 @@ class TestBridgeProtocol(unittest.TestCase):
             b.send("hello")
         self.assertIn("logged out", str(cm.exception))
 
+    def test_a_bridge_refusal_can_say_it_is_permanent(self):
+        b = chatgpt.BridgeSession(self.bridge(
+            'print(json.dumps({"error": "no session answer", "kind": "permanent"}))'))
+        with self.assertRaises(chatgpt.ChannelError) as cm:
+            b.send("hello")
+        self.assertEqual(cm.exception.kind, "permanent")
+
     def test_a_non_json_answer_is_malformed(self):
         b = chatgpt.BridgeSession(self.bridge('print("not json")'))
         with self.assertRaises(chatgpt.ChannelError) as cm:

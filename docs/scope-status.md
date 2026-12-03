@@ -31,14 +31,12 @@ Mission Control fleet, the ChatGPT and Gemini integrations, and a real end-to-en
 - **Gemini**: live and verified (`orchestrator/modelclient.py`, `orchestrator/analyst.py`).
   The analyst verifier makes one bounded call and can only answer ok / did_not_run /
   not_verified.
-- **ChatGPT**: the channel exists and is closed (`orchestrator/chatgpt.py`,
-  `examples/chatgpt_worker.py`). No API is used or assumed: the only route is a browser
-  session through an operator-supplied bridge program speaking one JSON line each way.
-  Off by default in three separate ways: the channel block must say enabled, a bridge must
-  be configured, and a bridge that drives the owner's own account additionally needs
-  `allow_real_profile`. The worker refuses unless it is started with
-  `--allow-browser-session`. Nothing here opens a browser, and the owner's real session has
-  never been started from this repo.
+- **ChatGPT**: enabled 2026-12-03 with the owner's explicit approval, and run once for real
+  (`orchestrator/chatgpt.py`, `examples/chatgpt_worker.py`, `examples/chatgpt_bridge.py`,
+  `docs/chatgpt-channel.md`). No API is used or assumed: the only route is his browser
+  session. The browser step is operator-serviced through a recorded-session bridge that
+  refuses any prompt it has no record for. See `docs/chatgpt-channel.md` for the live result
+  and the rules while it is on.
 - **Real end-to-end run**: done repeatedly on this machine (submit -> plan -> steps ->
   verification -> result, plus a refused submission and a negative CLI run), see
   `PIPELINE_LIVE_RUN*.txt`, `LIVE_*.txt`, `TEST_RESULTS*.txt`. There is no long-running
