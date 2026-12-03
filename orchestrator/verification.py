@@ -12,6 +12,9 @@ goes through a verifier that runs *outside* the worker:
 * ``semantic``  - the answer's meaning is checked against its task type: arithmetic
                   recomputed, reference facts matched by value, unsupported numbers
                   refused. See orchestrator/semantics.py.
+* ``prose``     - an opt-in model check for what no deterministic rule sees: a wrong
+                  word, a misattributed quote, a false claim with no number. Only a
+                  readable "pass" passes; anything else is not verified.
 
 Verifiers receive the worker's result as *untrusted input* and are expected to
 recompute or re-derive the property they check. Worker-supplied "evidence" is
@@ -278,9 +281,106 @@ def _answer_text(result):
     return result if isinstance(result, str) else str(result)
 
 
+PROSE_PROMPT = """You are checking one answer against the task it answers.
+
+TASK PAYLOAD:
+%s
+
+ANSWER:
+%s
+
+Decide whether the answer asserts anything false, anything attributed to the wrong
+source, or anything the payload does not support. Judge meaning, not style. A
+number that is wrong counts; a wording you would have written differently does not.
+
+Reply with one JSON object and nothing else:
+{"verdict": "pass", "defects": []}
+or
+{"verdict": "fail", "defects": ["<what is wrong, in one line>", ...]}
+"""
+
+
+class ProseVerifier(Verifier):
+    """A model-backed check for what a deterministic check cannot see: a wrong word,
+    a misattributed quote, a false claim with no number in it.
+
+    Opt-in twice over: the engine registers it only when the operator supplies a
+    client, and it runs only for a spec whose acceptance names it. A normal run
+    spends no model quota.
+
+    The rule that matters: only an explicit, readable "pass" passes. A provider
+    error, a quota refusal, a timeout, an empty reply or a reply that is not the
+    agreed JSON all produce a failed verification that says it did not run. There
+    is no path from "we could not check" to "it passed".
+    """
+
+    name = "prose"
+    stoppable = False
+
+    def __init__(self, client, max_chars=4000, timeout=None):
+        self.client = client
+        self.max_chars = int(max_chars)
+        self.timeout = timeout
+
+    def verify(self, ctx):
+        payload = str(ctx.payload if ctx.payload is not None else "")[:self.max_chars]
+        answer = _answer_text(ctx.result)[:self.max_chars]
+        if not answer.strip():
+            return models.VerificationResult(
+                False, ["the prose check had no answer to read"],
+                {"kind": "prose"}, verifier=self.name)
+        prompt = PROSE_PROMPT % (payload, answer)
+        started = time.time()
+        try:
+            reply = self.client.generate(prompt, timeout=self.timeout)
+        except BaseException as e:  # a provider failure is never a pass
+            return models.VerificationResult(
+                False, ["the prose check did not run: %s" % (str(e)[:200] or type(e).__name__,)],
+                {"kind": "prose", "error": repr(e)[:400],
+                 "duration": round(time.time() - started, 4)}, verifier=self.name)
+        verdict, defects, raw = _parse_prose_verdict(reply)
+        ev = {"kind": "prose", "verdict": verdict, "reply": (raw or "")[:400],
+              "duration": round(time.time() - started, 4)}
+        if verdict == "pass":
+            return models.VerificationResult(True, ["the prose check found nothing false"], ev,
+                                             verifier=self.name)
+        if verdict == "fail":
+            return models.VerificationResult(False, defects or ["the prose check rejected the answer"],
+                                             ev, verifier=self.name)
+        return models.VerificationResult(
+            False, ["the prose check's reply could not be read as a verdict, so the answer "
+                    "is not verified"], ev, verifier=self.name)
+
+
+def _parse_prose_verdict(reply):
+    """(verdict, defects, raw). verdict is 'pass', 'fail' or None when unreadable."""
+    raw = reply if isinstance(reply, str) else json.dumps(reply, default=str)
+    if not isinstance(raw, str) or not raw.strip():
+        return None, [], ""
+    doc = None
+    start, end = raw.find("{"), raw.rfind("}")
+    if start != -1 and end > start:
+        try:
+            doc = json.loads(raw[start:end + 1])
+        except ValueError:
+            doc = None
+    if not isinstance(doc, dict):
+        return None, [], raw
+    verdict = str(doc.get("verdict") or "").strip().lower()
+    defects = doc.get("defects")
+    if not isinstance(defects, list):
+        defects = []
+    defects = [str(d) for d in defects if str(d).strip()]
+    if verdict in ("pass", "accept", "accepted", "ok"):
+        return "pass", [], raw
+    if verdict in ("fail", "reject", "rejected", "failed"):
+        return "fail", defects or ["the prose check rejected the answer"], raw
+    return None, [], raw
+
+
 class VerificationEngine:
     def __init__(self, default="accept", timeout=30.0, max_lingering=16,
-                 allow_spec_command=False):
+                 allow_spec_command=False, prose_client=None):
         # A task spec is untrusted input: it arrives through the queue, the API and
         # anything else that can submit work. Letting it name a program to run turned
         # every submission into code execution with the orchestrator's privileges, so
@@ -293,6 +393,12 @@ class VerificationEngine:
         self._verifiers = {}
         self._lingering = set()  # verifier threads that outlived their timeout
         self.register(AcceptVerifier())
+        # The model-backed prose check is off unless the operator supplies a client.
+        # A spec that asks for it without one fails the verification: it never
+        # quietly passes because the check could not run.
+        self.prose_client = prose_client
+        if prose_client is not None:
+            self.register(ProseVerifier(prose_client))
         self.default = default
         if default not in self._verifiers:
             raise ValueError("unknown default verifier %r" % (default,))

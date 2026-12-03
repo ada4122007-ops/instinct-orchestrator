@@ -37,6 +37,37 @@ context, unlike `command`, whose argv a spec may not name.
 An unknown kind is refused. It fails the verification; it never passes as if
 something had checked the answer.
 
+## The prose check (opt-in, model-backed)
+
+Numbers and dates are checkable without a model. A wrong word, a misattributed
+quote and a false claim with no number in it are not, so there is a second,
+separate check for them: `{"acceptance": {"verifier": "prose"}}`.
+
+It is opt-in twice over, because it spends model quota:
+
+1. the operator has to give the engine a client (`--verifier-prose-model
+   gemini-3.1-flash-lite`, a free-tier model);
+2. the spec has to name `prose` in its acceptance.
+
+A run that does neither calls no model at all, which is the normal case.
+
+The rule it enforces is the one that matters: **only an explicit, readable
+`pass` passes.** A provider error, a quota refusal (429), a timeout, an empty
+reply, or a reply that is not the agreed JSON all produce a failed verification
+whose reason says the check did not run. There is no path from "we could not
+check" to "it passed", and a task whose prose check could not run stays
+unverified rather than completing.
+
+Prompt-injection note: the answer and the payload are untrusted text handed to a
+model whose only output is a verdict. The verdict is parsed, not executed, and a
+verdict the parser cannot read is a failure, so the worst a hostile answer can do
+is fail its own check.
+
+Live evidence against the free-tier model (three calls, no paid key): a correct
+answer returned `pass`; a quote attributed to Churchill that Kennedy said
+returned `fail` with the correction in the defect; a wrong model name returned
+HTTP 404 and was recorded as "did not run", not as a pass.
+
 ## Reference facts are the spec author's responsibility
 
 The verifier measures the answer against the facts the acceptance criteria carry.
@@ -63,6 +94,13 @@ be a second, silent source of truth.
   plausible-sounding falsehood with no number in it is not caught here.
 
 ## What is proven
+
+`tests/test_p2_prose_verification.py`, 12 tests: off by default, no model call for
+a spec that did not ask, a readable pass, a readable fail with its defect, a pass
+inside chatter, and the five ways a check cannot run (no client, provider error,
+quota refusal, empty reply, empty answer) each failing rather than passing, plus
+the end-to-end property that neither a rejection nor a broken provider completes a
+task. Eleven of the twelve fail on 1e4b037.
 
 `tests/test_p2_semantic_verification.py`, 18 tests: the five cases the review asked
 for (correct answer, arithmetic error, historical error, unsupported claim, no deep
