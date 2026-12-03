@@ -139,6 +139,11 @@ Add `queue/<name>.json` on `main` and push. The next scheduled run picks it up:
 The `id` is the idempotency key. To run the same prompt again, use a new id. To retire a
 task, delete its file: the result stays in the state branch.
 
+`queue/17-times-3.json` is the smoke task. It is what proved the path end to end on
+2026-12-03 (answered by `gemini-3.1-flash-lite`, verified against `expected_answer`, one
+attempt), and it is left in place on purpose: later runs skip it as already submitted, and
+it keeps the pipeline exercised when the state branch is ever recreated.
+
 ### Cost
 
 Checked against docs.github.com on 2026-12-03. A private repository on the free plan gets
