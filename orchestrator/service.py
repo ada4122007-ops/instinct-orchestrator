@@ -26,6 +26,9 @@ Config (JSON; every key optional except paths default under ``base_dir``):
                         A task that requires one of these capabilities is dispatched to it instead
                         of a model worker, so real work (a CLI agent, a build, a script) can run
                         behind the same queue, leases and verification as everything else.
+    http                {"enabled": bool, "host", "port", "token_env"}. A loopback HTTP front
+                        with four operations: submit, status, result, cancel. Off by default;
+                        every request needs the bearer token in the named environment variable.
     redact              {"env": ["NAME", ...]}: environment variables whose values are
                         scrubbed from everything the service writes to disk (results,
                         rejection reasons, the status heartbeat), so a secret that reaches
@@ -87,6 +90,7 @@ DEFAULTS = {
     "mock_delay": 0.0, "gemini_model": None, "gemini_models": None, "max_run_seconds": None,
     "extra_workers": [], "verifiers": [], "analyst": {"enabled": False, "timeout": 45.0},
     "effects": {"authorized": []}, "redact": {"env": []},
+    "http": {"enabled": False, "host": "127.0.0.1", "port": 8765, "token_env": None},
 }
 _ID_OK = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 
@@ -172,6 +176,30 @@ def _verifiers(value):
             raise ConfigError("%s.timeout must be a number > 0" % where)
         out.append({"name": name, "command": cmd, "timeout": float(timeout)})
     return out
+
+
+def _http(value):
+    if not isinstance(value, dict):
+        raise ConfigError("http must be an object")
+    unknown = sorted(set(value) - {"enabled", "host", "port", "token_env"})
+    if unknown:
+        raise ConfigError("http: unknown keys: %s" % ", ".join(unknown))
+    enabled = value.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise ConfigError("http.enabled must be true or false")
+    host = value.get("host", "127.0.0.1")
+    if not isinstance(host, str) or not host:
+        raise ConfigError("http.host must be a non-empty string")
+    port = value.get("port", 8765)
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        raise ConfigError("http.port must be an integer between 1 and 65535")
+    token_env = value.get("token_env")
+    if token_env is not None and (not isinstance(token_env, str) or not token_env):
+        raise ConfigError("http.token_env must be an environment variable name")
+    if enabled and not token_env:
+        # An unauthenticated control surface is not something to start by accident.
+        raise ConfigError("http.enabled requires http.token_env: the API needs a token")
+    return {"enabled": enabled, "host": host, "port": port, "token_env": token_env}
 
 
 def _redact(value):
@@ -268,6 +296,7 @@ def load_config(path_or_dict):
     cfg["analyst"] = _analyst(cfg["analyst"])
     cfg["effects"] = _effects(cfg["effects"])
     cfg["redact"] = _redact(cfg["redact"])
+    cfg["http"] = _http(cfg["http"])
     base = os.path.abspath(cfg["base_dir"])
     cfg["base_dir"] = base
     cfg["db_path"] = os.path.join(base, "db", "state.db")
@@ -371,6 +400,8 @@ class Service:
         self.stop_event = threading.Event()
         self.extra_verifiers = {}
         self.analyst = None
+        self.httpd = None
+        self.http_thread = None
         self.secrets = _redact_mod.collect(os.environ, self.cfg["redact"]["env"])
         self.accepted_this_run = 0
         self.exit_reason = None
@@ -531,6 +562,42 @@ class Service:
             os.replace(path, os.path.join(self.cfg["inbox"], "accepted", name))
         return n
 
+    # -- API surface (used by orchestrator.http_api) -----------------------
+    def enqueue_document(self, tid, doc):
+        """Submit through the same inbox file the directory protocol uses, so every rule
+        the service already enforces applies to an API submission too."""
+        path = os.path.join(self.cfg["inbox"], tid + ".json")
+        tmp = path + ".tmp-%d" % os.getpid()
+        with open(tmp, "w") as f:
+            json.dump(doc, f)
+        os.replace(tmp, path)
+
+    def task_status(self, tid):
+        try:
+            row = self.orch.core.get(tid)
+        except Exception:
+            return None
+        if row is None:
+            return None
+        out = {"id": tid, "status": row["status"], "attempts": row["attempts"]}
+        if row["status"] == "failed" and row.get("error"):
+            out["error"] = row["error"]
+        return out
+
+    def task_result(self, tid):
+        path = os.path.join(self.cfg["results"], tid + ".json")
+        try:
+            with open(path) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return None
+
+    def cancel_task(self, tid):
+        try:
+            return bool(self.orch.cancel(tid))
+        except Exception:
+            return False
+
     def _exists(self, tid):
         try:
             self.orch.core.get(tid)
@@ -606,6 +673,13 @@ class Service:
             self.analyst = Analyst(self.client, enabled=True,
                                    timeout=self.cfg["analyst"]["timeout"])
             self.orch.verifier.register_callable("analyst", make_verifier(self.analyst))
+        if self.cfg["http"]["enabled"]:
+            from .http_api import serve as _serve_http
+            token = (os.environ.get(self.cfg["http"]["token_env"]) or "").strip()
+            if not token:
+                raise ConfigError("http: %s is empty" % self.cfg["http"]["token_env"])
+            self.httpd, self.http_thread = _serve_http(
+                self, self.cfg["http"]["host"], self.cfg["http"]["port"], token)
         t0 = time.monotonic()
         self.write_status(force=True)
         try:
