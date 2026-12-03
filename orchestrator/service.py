@@ -19,11 +19,23 @@ Config (JSON; every key optional except paths default under ``base_dir``):
     gemini_model        Gemini model name (env GEMINI_MODEL also works)
     gemini_models       ordered list (or env GEMINI_MODELS, comma separated): fall back to the next
                         model on a retryable failure. Default chain: DEFAULT_MODEL_CHAIN.
+    extra_workers       list of non-model workers, each run as a separate process:
+                        {"id", "capabilities", "command", "max_concurrency", "env_allow"}.
+                        A task that requires one of these capabilities is dispatched to it instead
+                        of a model worker, so real work (a CLI agent, a build, a script) can run
+                        behind the same queue, leases and verification as everything else.
+    verifiers           list of independent command verifiers registered by name:
+                        {"name", "command", "timeout"}. Exit code 0 = pass. A task names one with
+                        "verifier": "<name>" in its inbox file.
     mock_delay          seconds the mock client sleeps per call (testing; default 0)
     mock_reply          reply used by the mock client (default: echoes prompt as answer)
 
 Queue protocol: drop ``<name>.json`` into inbox/ containing
-    {"prompt": "...", "id": "optional-id", "max_attempts": n, "expected_answer": x}
+    {"prompt": "...", "id": "optional-id", "max_attempts": n, "expected_answer": x,
+     "requires": ["llm"], "verifier": "name"}
+``requires`` names the capability a worker must have (default ``["llm"]``, the model
+workers); ``verifier`` names a registered verifier (``command`` is the built-in one,
+``expected_answer`` and any name from ``verifiers`` are also accepted).
 The file is moved to inbox/accepted/ (or inbox/rejected/ if invalid) only AFTER the
 task is durably submitted. Submission is idempotent by id, so a crash between submit
 and move cannot duplicate or lose work. When a task reaches a terminal state the
@@ -47,8 +59,8 @@ from .modelclient import (GeminiModelClient, GeminiFallbackClient, MockModelClie
                           alt_provider_specs)
 from .orchestrator import Orchestrator, OwnershipError
 from .policy import RetryPolicy
-from .verification import VerificationEngine
-from .workers import ThreadRunner
+from .verification import CommandVerifier, VerificationEngine
+from .workers import ProcessRunner, ThreadRunner
 
 DEFAULTS = {
     "base_dir": ".", "model": "auto", "workers": 2, "max_queue": 50,
@@ -56,6 +68,7 @@ DEFAULTS = {
     "lease_seconds": 30.0, "ownership_ttl": None, "poll_interval": 0.05,
     "shutdown_grace": 10.0, "exit_when_idle": False, "mock_reply": None,
     "mock_delay": 0.0, "gemini_model": None, "gemini_models": None, "max_run_seconds": None,
+    "extra_workers": [], "verifiers": [],
 }
 _ID_OK = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 
@@ -65,6 +78,78 @@ MAX_CONSECUTIVE_ERRORS = 20
 
 class ConfigError(ValueError):
     pass
+
+
+# Names the verification engine already owns: a config that registers one of these
+# would silently replace a built-in check with something the operator did not mean.
+RESERVED_VERIFIER_NAMES = frozenset({"accept", "schema", "callable", "command", "semantic", "prose"})
+
+
+def _str_list(value, what):
+    if not isinstance(value, list) or not value or not all(isinstance(v, str) and v for v in value):
+        raise ConfigError("%s must be a non-empty list of non-empty strings" % what)
+    return [str(v) for v in value]
+
+
+def _extra_workers(value):
+    """Validate and normalise the non-model worker list. Every field is checked here so a
+    bad config fails at start-up, not on the first task that needs the worker."""
+    if not isinstance(value, list):
+        raise ConfigError("extra_workers must be a list")
+    out, seen = [], set()
+    for i, item in enumerate(value):
+        where = "extra_workers[%d]" % i
+        if not isinstance(item, dict):
+            raise ConfigError("%s must be an object" % where)
+        unknown = sorted(set(item) - {"id", "capabilities", "command", "max_concurrency", "env_allow"})
+        if unknown:
+            raise ConfigError("%s: unknown keys: %s" % (where, ", ".join(unknown)))
+        wid = item.get("id")
+        if not isinstance(wid, str) or not _ID_OK.match(wid):
+            raise ConfigError("%s: id must match %s" % (where, _ID_OK.pattern))
+        if re.match(r"^agent-\d+$", wid):
+            raise ConfigError("%s: id %r collides with a model worker name" % (where, wid))
+        if wid in seen:
+            raise ConfigError("%s: duplicate worker id %r" % (where, wid))
+        seen.add(wid)
+        caps = _str_list(item.get("capabilities"), where + ".capabilities")
+        cmd = _str_list(item.get("command"), where + ".command")
+        mc = item.get("max_concurrency", 1)
+        if isinstance(mc, bool) or not isinstance(mc, int) or mc < 1:
+            raise ConfigError("%s.max_concurrency must be an int >= 1" % where)
+        env = item.get("env_allow")
+        if env is not None:
+            env = _str_list(env, where + ".env_allow")
+        out.append({"id": wid, "capabilities": caps, "command": cmd,
+                    "max_concurrency": mc, "env_allow": env})
+    return out
+
+
+def _verifiers(value):
+    if not isinstance(value, list):
+        raise ConfigError("verifiers must be a list")
+    out, seen = [], set()
+    for i, item in enumerate(value):
+        where = "verifiers[%d]" % i
+        if not isinstance(item, dict):
+            raise ConfigError("%s must be an object" % where)
+        unknown = sorted(set(item) - {"name", "command", "timeout"})
+        if unknown:
+            raise ConfigError("%s: unknown keys: %s" % (where, ", ".join(unknown)))
+        name = item.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ConfigError("%s.name must be a non-empty string" % where)
+        if name in RESERVED_VERIFIER_NAMES:
+            raise ConfigError("%s.name %r is a built-in verifier and cannot be replaced" % (where, name))
+        if name in seen:
+            raise ConfigError("%s: duplicate verifier name %r" % (where, name))
+        seen.add(name)
+        cmd = _str_list(item.get("command"), where + ".command")
+        timeout = item.get("timeout", 30.0)
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+            raise ConfigError("%s.timeout must be a number > 0" % where)
+        out.append({"name": name, "command": cmd, "timeout": float(timeout)})
+    return out
 
 
 def load_config(path_or_dict):
@@ -95,6 +180,8 @@ def load_config(path_or_dict):
     for k in ("attempt_timeout", "lease_seconds", "poll_interval", "shutdown_grace"):
         if isinstance(cfg[k], bool) or not isinstance(cfg[k], (int, float)) or cfg[k] <= 0:
             raise ConfigError("%s must be a number > 0" % k)
+    cfg["extra_workers"] = _extra_workers(cfg["extra_workers"])
+    cfg["verifiers"] = _verifiers(cfg["verifiers"])
     base = os.path.abspath(cfg["base_dir"])
     cfg["base_dir"] = base
     cfg["db_path"] = os.path.join(base, "db", "state.db")
@@ -241,6 +328,13 @@ class Service:
         for i in range(c["workers"]):
             self.orch.register_worker("agent-%d" % i, capabilities=["llm"], max_concurrency=1,
                                       runner=ThreadRunner(worker))
+        for w in c["extra_workers"]:
+            kwargs = {}
+            if w["env_allow"] is not None:
+                kwargs["env_allow"] = w["env_allow"]
+            self.orch.register_worker(w["id"], capabilities=w["capabilities"],
+                                      max_concurrency=w["max_concurrency"],
+                                      runner=ProcessRunner(w["command"], **kwargs))
 
     def request_stop(self, *_):
         self.stop_event.set()
@@ -285,12 +379,20 @@ class Service:
                 if not _ID_OK.match(tid):
                     raise ValueError("bad task id %r" % tid)
                 payload = {"prompt": prompt}
+                requires = doc.get("requires")
+                if requires is None:
+                    requires = ["llm"]
+                elif (not isinstance(requires, list) or not requires
+                      or not all(isinstance(r, str) and r for r in requires)):
+                    raise ValueError("'requires' must be a non-empty list of strings")
                 acceptance = RESULT_ACCEPTANCE
                 if "expected_answer" in doc:
                     payload["expected_answer"] = doc["expected_answer"]
                     acceptance = {"verifier": "callable", "name": "expected_answer"}
                 elif doc.get("acceptance_name"):
                     acceptance = {"verifier": "callable", "name": str(doc["acceptance_name"])}
+                elif doc.get("verifier"):
+                    acceptance = {"verifier": str(doc["verifier"])}
                 attempts = int(doc.get("max_attempts") or self.cfg["max_attempts"])
             except (OSError, ValueError, TypeError) as e:
                 try:
@@ -300,7 +402,7 @@ class Service:
                 continue
             existed = self._exists(tid)
             if not existed:
-                self.orch.submit(payload, requires=["llm"], acceptance=acceptance,
+                self.orch.submit(payload, requires=requires, acceptance=acceptance,
                                  attempt_timeout=self.cfg["attempt_timeout"],
                                  max_attempts=attempts, idem_key="inbox:" + tid, task_id=tid)
                 self.accepted_this_run += 1
@@ -367,6 +469,13 @@ class Service:
         self.orch.verifier.register_callable("expected_answer", _expected_answer)
         for name, fn in self.extra_verifiers.items():
             self.orch.verifier.register_callable(name, fn)
+        for v in self.cfg["verifiers"]:
+            # CommandVerifier carries the class name "command"; registering it under the
+            # operator's name needs the instance name set, or every entry would replace
+            # the same verifier and the tasks naming the others would fail as unavailable.
+            verifier = CommandVerifier(v["command"], timeout=v["timeout"])
+            verifier.name = v["name"]
+            self.orch.verifier.register(verifier)
         t0 = time.monotonic()
         self.write_status(force=True)
         try:
