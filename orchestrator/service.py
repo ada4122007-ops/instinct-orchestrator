@@ -24,6 +24,11 @@ Config (JSON; every key optional except paths default under ``base_dir``):
                         A task that requires one of these capabilities is dispatched to it instead
                         of a model worker, so real work (a CLI agent, a build, a script) can run
                         behind the same queue, leases and verification as everything else.
+    analyst             {"enabled": bool, "timeout": seconds}. Off by default. When enabled,
+                        the service registers an "analyst" verifier: one extra free-model read
+                        that passes only if the call ran and the model said the answer holds.
+                        A failure, an exhausted quota or an unparsable reply fails the task as
+                        not_verified / did_not_run, never as a pass.
     verifiers           list of independent command verifiers registered by name:
                         {"name", "command", "timeout"}. Exit code 0 = pass. A task names one with
                         "verifier": "<name>" in its inbox file.
@@ -68,7 +73,7 @@ DEFAULTS = {
     "lease_seconds": 30.0, "ownership_ttl": None, "poll_interval": 0.05,
     "shutdown_grace": 10.0, "exit_when_idle": False, "mock_reply": None,
     "mock_delay": 0.0, "gemini_model": None, "gemini_models": None, "max_run_seconds": None,
-    "extra_workers": [], "verifiers": [],
+    "extra_workers": [], "verifiers": [], "analyst": {"enabled": False, "timeout": 45.0},
 }
 _ID_OK = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 
@@ -152,6 +157,23 @@ def _verifiers(value):
     return out
 
 
+def _analyst(value):
+    """The analyst is opt-in: absent or disabled means the verifier is not registered at all,
+    so a task naming it fails as an unknown verifier instead of passing unchecked."""
+    if not isinstance(value, dict):
+        raise ConfigError("analyst must be an object")
+    unknown = sorted(set(value) - {"enabled", "timeout"})
+    if unknown:
+        raise ConfigError("analyst: unknown keys: %s" % ", ".join(unknown))
+    enabled = value.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise ConfigError("analyst.enabled must be true or false")
+    timeout = value.get("timeout", 45.0)
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+        raise ConfigError("analyst.timeout must be a number > 0")
+    return {"enabled": enabled, "timeout": float(timeout)}
+
+
 def load_config(path_or_dict):
     if isinstance(path_or_dict, dict):
         raw = dict(path_or_dict)
@@ -182,6 +204,7 @@ def load_config(path_or_dict):
             raise ConfigError("%s must be a number > 0" % k)
     cfg["extra_workers"] = _extra_workers(cfg["extra_workers"])
     cfg["verifiers"] = _verifiers(cfg["verifiers"])
+    cfg["analyst"] = _analyst(cfg["analyst"])
     base = os.path.abspath(cfg["base_dir"])
     cfg["base_dir"] = base
     cfg["db_path"] = os.path.join(base, "db", "state.db")
@@ -284,6 +307,7 @@ class Service:
         self.client = client or build_client(self.cfg)
         self.stop_event = threading.Event()
         self.extra_verifiers = {}
+        self.analyst = None
         self.accepted_this_run = 0
         self.exit_reason = None
         self.orch = None
@@ -449,6 +473,7 @@ class Service:
                 "pid": os.getpid(), "state": state, "started_at": self.started_at,
                 "updated_at": now, "model": self.client.name,
                 "workers": self.cfg["workers"], "accepted_this_run": self.accepted_this_run,
+                "analyst": bool(self.cfg["analyst"]["enabled"]),
                 "max_tasks_per_run": self.cfg["max_tasks_per_run"],
                 "last_error": self.last_error, "error_count": self.error_count})
         except OSError:
@@ -476,6 +501,11 @@ class Service:
             verifier = CommandVerifier(v["command"], timeout=v["timeout"])
             verifier.name = v["name"]
             self.orch.verifier.register(verifier)
+        if self.cfg["analyst"]["enabled"]:
+            from .analyst import Analyst, make_verifier
+            self.analyst = Analyst(self.client, enabled=True,
+                                   timeout=self.cfg["analyst"]["timeout"])
+            self.orch.verifier.register_callable("analyst", make_verifier(self.analyst))
         t0 = time.monotonic()
         self.write_status(force=True)
         try:
