@@ -131,6 +131,22 @@ def lenient_verdict(text):
     return None, False
 
 
+def _wrong_shape(text):
+    """True only for a JSON object that has no "answer" key: the repairable failure."""
+    try:
+        doc = json.loads(_strip_fence(text))
+    except (ValueError, TypeError):
+        return False
+    return isinstance(doc, dict) and "answer" not in doc
+
+
+REPAIR_PROMPT = (
+    "Your previous reply could not be read: %s\n\n"
+    "Reply again with ONE JSON object and nothing else, of the shape {\"answer\": ...}, "
+    "where the value is the answer you already gave.\n\nPREVIOUS REPLY:\n%s"
+)
+
+
 class ModelWorker:
     """A worker the orchestrator can run. Construct with any ModelClient."""
 
@@ -153,18 +169,33 @@ class ModelWorker:
         if progress is not None:
             progress("calling model %s" % self.client.name)
         text = self.client.generate(prompt, timeout=timeout)
+        repaired = False
         if payload.get("lenient_reply"):
             # reviewer mode: never raise on shape; hand back what was said so the caller can repair
             answer, parsed = lenient_verdict(text)
             data = {"answer": answer}
         else:
-            data = parse_model_output(text)
+            try:
+                data = parse_model_output(text)
+            except MalformedModelOutput as first:
+                # One repair call, and only for the case that is actually a shape problem: a
+                # JSON object that answered the question under another key ({"result": 51}
+                # instead of {"answer": 51}). A reply that is not JSON at all is a different
+                # failure - the model ignored the contract, and asking again in the same
+                # conversation buys nothing. The parser stays strict either way: nothing here
+                # guesses an answer out of a stray key.
+                if not _wrong_shape(text):
+                    raise
+                data, text = self._repair(prompt, text, timeout, first)
+                repaired = True
         result = {
             "answer": data["answer"],
             "model": self.client.name,
             "prompt_chars": len(prompt),
             "output_chars": len(text),
         }
+        if repaired:
+            result["repaired"] = True
         if "confidence" in data:
             result["confidence"] = data["confidence"]
         if payload.get("lenient_reply"):
@@ -179,6 +210,21 @@ class ModelWorker:
             if info.get("skipped"):
                 result["fallbacks"] = info["skipped"]
         return result
+
+    def _repair(self, prompt, bad_text, timeout, first):
+        """Ask once more for the same answer in the required shape.
+
+        Returns (data, text) for the repaired reply. If the second reply is unusable too,
+        the ORIGINAL parse error is raised: it names what the model actually said, which is
+        the useful thing to see. A model error during the repair call (quota, timeout,
+        auth) is not swallowed - it is the real reason the task cannot continue.
+        """
+        try:
+            text = self.client.generate(REPAIR_PROMPT % (first, (bad_text or "")[:1500]),
+                                        timeout=timeout)
+            return parse_model_output(text), text
+        except MalformedModelOutput:
+            raise first
 
     def __call__(self, task):
         """ThreadRunner adapter: `task` is a workers.WorkerTask."""
