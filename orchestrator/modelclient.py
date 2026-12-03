@@ -260,10 +260,17 @@ def parse_model_list(text):
 
 def _walkable(err):
     """Errors another model could plausibly avoid: overload, rate limit, network, timeout,
-    or this model name not existing (404). Auth, bad request and bad output never walk."""
+    a reply this client could not read (HTTP 200 that is not a usable completion), or
+    this model name not existing (404). Auth and bad request never walk.
+
+    A malformed reply used to stop the whole chain: one provider answering 200 with
+    an error body, an empty completion or a non-JSON page took every other provider
+    down with it. It is the provider's fault, not the request's, so it walks."""
     if isinstance(err, ModelAuthError):
         return False
     if getattr(err, "status", None) == 404:
+        return True
+    if isinstance(err, MalformedModelOutput):
         return True
     return getattr(err, "kind", None) in ("retryable", "timeout")
 
