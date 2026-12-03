@@ -50,6 +50,10 @@ RETRYABLE_KINDS = frozenset({
     "retryable", "timeout", "heartbeat_lost", "worker_crash", "worker_unavailable",
     "lease_expired", "malformed_output", "verification_failed", "dispatch_error",
     "internal_error",
+    # A quota refusal is retryable, but only after a real wait: the provider (or the
+    # fleet router) has nothing left until its window resets, so retrying in one
+    # second burns an attempt and changes nothing. policy.RetryPolicy holds the floor.
+    "quota",
 })
 PERMANENT_KINDS = frozenset({
     "permanent", "invalid_input", "dependency_failed", "deadline_exceeded",
