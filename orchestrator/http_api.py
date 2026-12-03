@@ -103,7 +103,12 @@ def make_handler(service, token):
             for key in ("requires", "verifier", "effect", "max_attempts", "expected_answer"):
                 if key in doc:
                     body[key] = doc[key]
-            service.enqueue_document(tid, body)
+            try:
+                service.enqueue_document(tid, body)
+            except ValueError as e:
+                # The service refused the document (an unauthorized effect, an unknown
+                # verifier, a bad field). 202 here would tell the caller it was accepted.
+                raise ApiError(400, str(e))
             return self._send(202, {"id": tid, "state": "submitted"})
 
         def _status(self, tid):

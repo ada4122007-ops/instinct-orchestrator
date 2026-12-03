@@ -256,7 +256,11 @@ class Pipeline:
         # 2. steps, in order
         done = []
         for i, step in enumerate(plan):
-            r = self._call("step-%d" % (i + 1), WORKER, self._step_body(request, plan, done, step))
+            # The body carries the model's JSON contract; step_task carries the step
+            # itself, so a worker that is a CLI agent (which cannot answer in that
+            # contract) still knows what it was asked to do.
+            r = self._call("step-%d" % (i + 1), WORKER, self._step_body(request, plan, done, step),
+                           {"step_task": step["task"], "step_id": step["id"], "step_index": i})
             rec = {"id": step["id"], "task": step["task"], "status": r["status"],
                    "attempts": r["attempts"], "seconds": r["seconds"], "verification": r["verification"],
                    "model_used": r.get("model_used")}

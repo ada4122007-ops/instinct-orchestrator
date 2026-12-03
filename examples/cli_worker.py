@@ -63,11 +63,25 @@ def split_argv(argv):
     return template, spec_path
 
 
+def task_text(payload):
+    """What to hand the CLI: the step's own text when the caller supplied one.
+
+    A model worker is asked for a JSON object, so its prompt ends with a contract a
+    CLI agent would just read as instructions. step_task is that same step without
+    the contract, and it wins when present.
+    """
+    payload = payload or {}
+    step = payload.get("step_task")
+    if isinstance(step, str) and step.strip():
+        return step.strip()
+    return payload.get("prompt") or payload.get("instruction") or ""
+
+
 def work(payload, spec):
     template = list(_TEMPLATE) or list(spec.get("cli_template") or [])
     if not template:
         raise ValueError("no CLI template: pass it after '--' on the command line")
-    prompt = (payload or {}).get("prompt") or (payload or {}).get("instruction") or ""
+    prompt = task_text(payload)
     if not prompt.strip():
         raise ValueError("payload has no prompt")
     timeout = float((payload or {}).get("cli_timeout") or DEFAULT_TIMEOUT)
