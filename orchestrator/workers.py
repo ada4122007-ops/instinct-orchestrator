@@ -26,7 +26,10 @@ import time
 
 from . import models, policy
 
-DEFAULT_ENV_ALLOW = ("PATH", "LANG", "LC_ALL", "TZ", "TMPDIR", "HOME", "PYTHONPATH",
+# HOME is deliberately absent: inheriting it handed every worker the operator's
+# dotfiles, ~/.ssh, ~/.config/gh and anything else living in the real home. A worker
+# that needs a home gets its own workdir instead (see ProcessRunner._worker_env).
+DEFAULT_ENV_ALLOW = ("PATH", "LANG", "LC_ALL", "TZ", "TMPDIR", "PYTHONPATH",
                      "PYTHONHASHSEED")
 
 # Bounded artifacts: a chatty or stuck worker must not fill the disk. Logs are
@@ -228,6 +231,15 @@ class ProcessRunner(Runner):
         env["PYTHONUNBUFFERED"] = "1"
         return env
 
+    def _worker_env(self, ctx):
+        """The environment one worker gets: allowlisted, with HOME pointed at the
+        worker's own workdir so tools that need a home have a writable one that
+        holds nothing of the operator's."""
+        env = self._env()
+        if ctx.workdir:
+            env.setdefault("HOME", ctx.workdir)
+        return env
+
     def start(self, ctx):
         os.makedirs(ctx.workdir, exist_ok=True)
         spec = {
@@ -251,7 +263,7 @@ class ProcessRunner(Runner):
         self._files[ctx.assignment_id] = (out, err)
         ctx.runner = self
         ctx.proc = subprocess.Popen(
-            self.command + [ctx.spec_path], cwd=ctx.workdir, env=self._env(),
+            self.command + [ctx.spec_path], cwd=ctx.workdir, env=self._worker_env(ctx),
             stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
         ctx.pid = ctx.proc.pid
 
