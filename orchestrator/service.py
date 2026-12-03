@@ -809,10 +809,44 @@ class Service:
             pass
 
 
+def _as_number(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def answers_match(got, exp):
+    """Does the worker's answer match the expected one, allowing for the shape it came in?
+
+    A model answers 17*3 with the number 51; the operator wrote "51" in the task. Those are
+    the same answer, and failing the task over int-versus-string taught the operator to
+    distrust the verifier. Comparison is therefore by value: numbers numerically, text
+    stripped and case-insensitive, and never across types that mean different things
+    (True is not 1, None matches nothing).
+    """
+    if got is None or exp is None:
+        return False
+    if isinstance(got, bool) or isinstance(exp, bool):
+        return isinstance(got, bool) and isinstance(exp, bool) and got == exp
+    a, b = _as_number(got), _as_number(exp)
+    if a is not None and b is not None:
+        return a == b
+    if isinstance(got, str) and isinstance(exp, str):
+        return got.strip().lower() == exp.strip().lower()
+    return False
+
+
 def _expected_answer(ctx):
     got = ctx.result.get("answer") if isinstance(ctx.result, dict) else None
     exp = ctx.payload.get("expected_answer")
-    ok = got == exp
+    ok = answers_match(got, exp)
     return ok, [] if ok else ["answer %r != expected %r" % (got, exp)]
 
 
