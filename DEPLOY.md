@@ -96,8 +96,90 @@ that machine is decides whether the deployment is permanent:
 |---|---|---|---|
 | a machine that is always on (a home box, a spare PC, a phone-hosted Linux) | $0 | a real daemon, restarts on crash, resumes from SQLite | that machine stays on |
 | the Codespace already in use | $0 inside the monthly free hours | a daemon while the Codespace is awake; it sleeps when idle | nothing new |
-| GitHub Actions on a schedule, `exit_when_idle: true` | $0 inside the private-repo minutes | a queue drainer that runs for a few minutes per schedule, not a daemon | state carried between runs (artifact or committed data dir), which is the open design question |
+| GitHub Actions on a schedule, `exit_when_idle: true` | $0 inside the private-repo minutes | a queue drainer that runs for a few minutes per schedule, not a daemon | nothing beyond the repository: state is carried on the `orchestrator-state` branch. Built and running, see section 10 |
 | a free-tier VM (Oracle Always Free, GCP e2-micro) | $0 | a real daemon | a new account and card verification, which is the owner's decision |
 
 This sandbox is none of those: it restarts, and anything started here stops with it. A
 service started here proves the deployment works, not that it is permanent.
+
+## 10. The scheduled deployment that is actually running
+
+`.github/workflows/orchestrator-scheduled.yml` is the service, deployed. Every hour at
+minute 47 (and on manual dispatch) it does one drain: restore state, seed the queue, run
+the service with `exit_when_idle`, report, save state, keep the artifacts.
+
+### How it is put together
+
+| piece | where it lives | why |
+|---|---|---|
+| the run | `orchestrator-scheduled.yml`, cron `47 * * * *` | a scheduled run is billed per minute; a drain that answers the queue and exits costs one |
+| state | branch `orchestrator-state`: `data/db/state.db`, `data/results/`, `data/status.json`, `data/inbox/` | durable, diffable, and free. An artifact or cache can expire (14 and 7 days) and would silently lose the queue |
+| the queue | `queue/*.json` on `main` | work is declared in the repository, so a task is reviewable before it runs |
+| one commit of history | the save step writes a tree and force-pushes a single commit per run | the state is a snapshot, not a history; otherwise the branch grows by a commit every hour forever |
+| no overlap | `concurrency: group: orchestrator-service, cancel-in-progress: false` | a second run waits; two drains never own the database at once |
+| no duplicates | submission is idempotent by task id, and a queue file already in `inbox/accepted/` is not seeded again | a re-run, a retry or a replayed file cannot answer the same task twice |
+| secrets | `GEMINI_API_KEY` (and `GROQ_API_KEY` / `OPENROUTER_API_KEY`) from GitHub Secrets | no key in the repository. The run also greps its own log for each key value and fails if one appears |
+| what the run leaves behind | run summary (health + results table), artifact `orchestrator-run-<id>` with `results/` and `service.log` (14 days) | evidence for every run without keeping a log forever |
+
+`orchestrator/actions_run.py` holds the two pieces that are not the service itself:
+`prepare` writes the run config and seeds the queue; `report` reads the state the run left
+behind and exits non-zero on the things that mean the run was broken (no heartbeat, a
+refused queue file, a completed task with no result, a task that failed in this run). A
+failure from an earlier run does not fail a later one: `--since` takes the epoch the run
+started.
+
+### Adding work
+
+Add `queue/<name>.json` on `main` and push. The next scheduled run picks it up:
+
+```json
+{"id": "queue-my-task", "prompt": "...", "expected_answer": "...", "max_attempts": 2}
+```
+
+The `id` is the idempotency key. To run the same prompt again, use a new id. To retire a
+task, delete its file: the result stays in the state branch.
+
+### Cost
+
+Checked against docs.github.com on 2026-12-03. A private repository on the free plan gets
+$12 of Actions compute a month, and a Linux runner is $0.006 a minute, so about 2,000
+minutes; each run is billed at a minimum of one minute.
+
+| workflow | runs a month | minutes | cost |
+|---|---|---|---|
+| `orchestrator-scheduled` (hourly) | 720 | 720 | $4.32 |
+| `answer-issues` (hourly safety net) | 720 | 720 | $4.32 |
+| `tests` (on push) | ~50 | ~125 | $0.75 |
+| total | | ~1,565 | **~$9.39** |
+
+Under the $12, with about 400 minutes spare. A longer cadence is the lever: every 2 hours
+(`0 */2 * * *`) halves the first row, every 6 hours (`0 */6 * * *`) cuts it to a sixth. The
+`tests` workflow ignores pushes to `orchestrator-state`, so saving state never triggers CI.
+
+### Runbook: when a run is red
+
+1. Open the run page. The step summary already says what happened; the artifact
+   `orchestrator-run-<id>` has `service.log` and every result file.
+2. **`the service exited non-zero`**: read the log tail. Missing key means the secret is
+   gone from Settings > Secrets. A `ConfigError: unknown config keys` means
+   `orchestrator/actions_run.py` and the service config drifted apart. `OwnershipError`
+   means two runs owned the database: check that the concurrency group is intact.
+3. **`the run report found a problem`**: the summary names it.
+   - *no heartbeat*: the service never started; see the step above.
+   - *queued task file(s) were refused*: fix the JSON in `queue/`, and delete the file from
+     `data/inbox/rejected/` on the state branch (or push the fix under a new id).
+   - *completed task with no result file*: the state save probably failed; check the
+     "Save state" step.
+   - *task(s) failed in this run*: read that task's result in the artifact. A permanent
+     failure will not fix itself; remove or fix its queue file.
+4. **`Save state` failed**: the job needs `contents: write` and the `orchestrator-state`
+   branch must not be protected. Until it succeeds, the next run starts from the previous
+   state, so the same tasks run again (harmless, they are idempotent) but results are not
+   kept.
+5. **No run at all**: scheduled workflows only run from the default branch, GitHub drops
+   schedules on a repository with no activity for 60 days, and a schedule can be delayed
+   under load. Trigger `workflow_dispatch` to prove the path, then check the Actions tab
+   is enabled.
+6. **Turn it off**: Actions > orchestrator-scheduled > "Disable workflow". The state branch
+   keeps the last state; nothing else needs cleaning up.
+
