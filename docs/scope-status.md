@@ -7,7 +7,7 @@ Mission Control fleet, the ChatGPT and Gemini integrations, and a real end-to-en
 
 | # | Decision | Status | Where |
 | --- | --- | --- | --- |
-| 01 | delivery identity, stable across attempts | partial | submission is idempotent by task id (`service.ingest`, `Orchestrator.submit`); there is no separate `delivery_id` field |
+| 01 | delivery identity, stable across attempts | done, by task id | the task id IS the delivery identity: `Orchestrator.submit` refuses a second submission of the same id (`idem_key` / task id), every retry and reassignment reuses it, and `results/<id>.json` is written once per id. A separate `delivery_id` column would rename the same thing and need a migration, so it was not added |
 | 02 | assignment id + fence per attempt | done | `store.py`, `workers.py`, `scheduler.py` |
 | 03 | attempt id, not a bare number | done | `taskcore/core.py`, `store.py` |
 | 04 | validation split: shape at enqueue, state at dispatch | done | `service._prepare`, dispatch checks in `orchestrator.py` |
@@ -17,7 +17,7 @@ Mission Control fleet, the ChatGPT and Gemini integrations, and a real end-to-en
 | 08 | per-worker MAC over the payload | done | `workerlib.sign/verify`, `tests/test_p3_worker_auth.py` |
 | 09 | worker sees payload and its own directory only | done | `ProcessRunner` allowlisted env, scratch cwd, no db path in the spec |
 | 10 | secrets fetched at run time, never in payload or log | done | `extra_workers[].secrets` maps an env name to a file read at dispatch; the value goes into that child's environment only, never the spec, a log or a result, and joins the redaction set (`workers.py`, `service.learn_secret`, `tests/test_p3_runtime_secrets.py`) |
-| 11 | sensitive payloads marked and redacted in logs | partial | values are scrubbed (`redact.py`, `tests/test_p3_redaction.py`); payloads are not labelled sensitive |
+| 11 | sensitive payloads marked and redacted in logs | partial | secret values are scrubbed from every file the service writes (`redact.py`, `tests/test_p3_redaction.py`, `service.learn_secret`). A per-task `sensitive` flag that would scrub payload text from status and error strings is NOT built: the risk is that the same scrub would damage a legitimate answer that quotes the question, and that trade needs the owner, not a guess |
 | 12 | failure classes incl. quota, quota never retried immediately | done | `models.RETRYABLE_KINDS`, `policy.RetryPolicy.quota_delay`, `tests/test_p3_quota_class.py` |
 | 13 | quarantine after N failures, escalate to a human | done | `orchestrator.py`, `registry.py` |
 | 14 | same machine, one free worker, no VPS, no paid API | done | `deploy/install.sh`, config defaults |
