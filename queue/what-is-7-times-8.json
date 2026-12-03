@@ -1,0 +1,6 @@
+{
+  "id": "queue-7-times-8",
+  "prompt": "What is 7 times 8? Reply with the number only.",
+  "expected_answer": "56",
+  "max_attempts": 2
+}

@@ -45,6 +45,23 @@ class TestRepair(unittest.TestCase):
         self.assertIn("PREVIOUS REPLY", c.prompts[1])
         self.assertIn('{"result": 51}', c.prompts[1])
 
+    def test_a_bare_json_value_is_answered_again(self):
+        """Scheduled run 2026-12-03: Gemini replied `81` to a question asking for
+        {"answer": ...} and the task failed as malformed_output. The answer was right;
+        the shape was wrong. That is the same repair case as a stray key."""
+        c = ScriptedClient(["81", '{"answer": 81}'])
+        out = ModelWorker(c).run({"prompt": "what is 9*9?"})
+        self.assertEqual(out["answer"], 81)
+        self.assertTrue(out.get("repaired"))
+        self.assertEqual(len(c.prompts), 2)
+
+    def test_a_bare_json_value_that_stays_bare_still_fails(self):
+        c = ScriptedClient(["81", "81"])
+        with self.assertRaises(MalformedModelOutput) as cm:
+            ModelWorker(c).run({"prompt": "what is 9*9?"})
+        self.assertIn("JSON int", str(cm.exception))
+        self.assertEqual(len(c.prompts), 2)
+
     def test_the_repair_does_not_run_for_a_good_first_reply(self):
         c = ScriptedClient(['{"answer": 51}'])
         out = ModelWorker(c).run({"prompt": "what is 17*3?"})

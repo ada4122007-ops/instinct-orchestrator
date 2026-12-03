@@ -132,12 +132,21 @@ def lenient_verdict(text):
 
 
 def _wrong_shape(text):
-    """True only for a JSON object that has no "answer" key: the repairable failure."""
+    """True for a JSON reply that is not an object carrying an "answer" key.
+
+    That is the shape a model actually produces when it ignores the contract: an object
+    that answered under another key ({"result": 51}), or the bare value (81, [81]) where
+    the object was asked for. Both are the right answer wrapped wrong, so both get one
+    repair ask. A reply that is not JSON at all is not repairable: the model ignored the
+    contract entirely, and asking again in the same conversation buys nothing.
+    """
     try:
         doc = json.loads(_strip_fence(text))
     except (ValueError, TypeError):
         return False
-    return isinstance(doc, dict) and "answer" not in doc
+    if isinstance(doc, dict):
+        return "answer" not in doc
+    return True
 
 
 REPAIR_PROMPT = (
