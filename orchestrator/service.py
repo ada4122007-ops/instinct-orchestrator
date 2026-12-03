@@ -24,6 +24,10 @@ Config (JSON; every key optional except paths default under ``base_dir``):
                         A task that requires one of these capabilities is dispatched to it instead
                         of a model worker, so real work (a CLI agent, a build, a script) can run
                         behind the same queue, leases and verification as everything else.
+    redact              {"env": ["NAME", ...]}: environment variables whose values are
+                        scrubbed from everything the service writes to disk (results,
+                        rejection reasons, the status heartbeat), so a secret that reaches
+                        a worker's output does not land in a file.
     effects             {"authorized": [{"kind", "target", "note", "at"}]}. A task that
                         declares an external effect (email, payment, publish, booking) is
                         refused at intake unless a matching authorization is recorded here,
@@ -69,6 +73,7 @@ from .modelclient import (GeminiModelClient, GeminiFallbackClient, MockModelClie
                           alt_provider_specs)
 from .orchestrator import Orchestrator, OwnershipError
 from .policy import RetryPolicy
+from . import redact as _redact_mod
 from .verification import CommandVerifier, VerificationEngine
 from .workers import ProcessRunner, ThreadRunner
 
@@ -79,7 +84,7 @@ DEFAULTS = {
     "shutdown_grace": 10.0, "exit_when_idle": False, "mock_reply": None,
     "mock_delay": 0.0, "gemini_model": None, "gemini_models": None, "max_run_seconds": None,
     "extra_workers": [], "verifiers": [], "analyst": {"enabled": False, "timeout": 45.0},
-    "effects": {"authorized": []},
+    "effects": {"authorized": []}, "redact": {"env": []},
 }
 _ID_OK = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 
@@ -163,6 +168,18 @@ def _verifiers(value):
     return out
 
 
+def _redact(value):
+    if not isinstance(value, dict):
+        raise ConfigError("redact must be an object")
+    unknown = sorted(set(value) - {"env"})
+    if unknown:
+        raise ConfigError("redact: unknown keys: %s" % ", ".join(unknown))
+    names = value.get("env", [])
+    if not isinstance(names, list) or not all(isinstance(n, str) and n for n in names):
+        raise ConfigError("redact.env must be a list of environment variable names")
+    return {"env": list(names)}
+
+
 EFFECT_KINDS = ("email", "payment", "publish", "booking")
 
 
@@ -244,6 +261,7 @@ def load_config(path_or_dict):
     cfg["verifiers"] = _verifiers(cfg["verifiers"])
     cfg["analyst"] = _analyst(cfg["analyst"])
     cfg["effects"] = _effects(cfg["effects"])
+    cfg["redact"] = _redact(cfg["redact"])
     base = os.path.abspath(cfg["base_dir"])
     cfg["base_dir"] = base
     cfg["db_path"] = os.path.join(base, "db", "state.db")
@@ -347,6 +365,7 @@ class Service:
         self.stop_event = threading.Event()
         self.extra_verifiers = {}
         self.analyst = None
+        self.secrets = _redact_mod.collect(os.environ, self.cfg["redact"]["env"])
         self.accepted_this_run = 0
         self.exit_reason = None
         self.orch = None
@@ -413,7 +432,8 @@ class Service:
 
     def _reject(self, path, reason):
         dst = os.path.join(self.cfg["inbox"], "rejected", os.path.basename(path))
-        _atomic_json(dst + ".reason", {"reason": reason})
+        _atomic_json(dst + ".reason",
+                     {"reason": _redact_mod.text(str(reason), self.secrets)})
         os.replace(path, dst)
 
     def ingest(self):
@@ -524,6 +544,8 @@ class Service:
             else:
                 doc["failure_kind"] = meta.get("last_failure_kind")
                 doc["error"] = row.get("error") if hasattr(row, "get") else None
+            if self.secrets:
+                doc = _redact_mod.walk(doc, self.secrets)
             _atomic_json(out, doc)
 
     # -- health file ------------------------------------------------------
@@ -547,7 +569,8 @@ class Service:
     def _note_error(self, e):
         self.error_count += 1
         self._consecutive_errors += 1
-        self.last_error = {"at": time.time(), "type": type(e).__name__, "message": str(e)[:500]}
+        self.last_error = {"at": time.time(), "type": type(e).__name__,
+                           "message": _redact_mod.text(str(e)[:500], self.secrets)}
 
     # -- main loop --------------------------------------------------------
     def _inbox_pending(self):
