@@ -24,6 +24,11 @@ Config (JSON; every key optional except paths default under ``base_dir``):
                         A task that requires one of these capabilities is dispatched to it instead
                         of a model worker, so real work (a CLI agent, a build, a script) can run
                         behind the same queue, leases and verification as everything else.
+    effects             {"authorized": [{"kind", "target", "note", "at"}]}. A task that
+                        declares an external effect (email, payment, publish, booking) is
+                        refused at intake unless a matching authorization is recorded here,
+                        and its idempotency key is derived from the effect, so a resubmission
+                        of the same effect cannot produce a second one.
     analyst             {"enabled": bool, "timeout": seconds}. Off by default. When enabled,
                         the service registers an "analyst" verifier: one extra free-model read
                         that passes only if the call ran and the model said the answer holds.
@@ -74,6 +79,7 @@ DEFAULTS = {
     "shutdown_grace": 10.0, "exit_when_idle": False, "mock_reply": None,
     "mock_delay": 0.0, "gemini_model": None, "gemini_models": None, "max_run_seconds": None,
     "extra_workers": [], "verifiers": [], "analyst": {"enabled": False, "timeout": 45.0},
+    "effects": {"authorized": []},
 }
 _ID_OK = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 
@@ -157,6 +163,38 @@ def _verifiers(value):
     return out
 
 
+EFFECT_KINDS = ("email", "payment", "publish", "booking")
+
+
+def _effects(value):
+    """Authorizations for effects outside the system. Empty by default: an effect task is
+    refused until the operator records a matching authorization."""
+    if not isinstance(value, dict):
+        raise ConfigError("effects must be an object")
+    unknown = sorted(set(value) - {"authorized"})
+    if unknown:
+        raise ConfigError("effects: unknown keys: %s" % ", ".join(unknown))
+    authorized = value.get("authorized", [])
+    if not isinstance(authorized, list):
+        raise ConfigError("effects.authorized must be a list")
+    out = []
+    for i, item in enumerate(authorized):
+        where = "effects.authorized[%d]" % i
+        if not isinstance(item, dict):
+            raise ConfigError("%s must be an object" % where)
+        unknown = sorted(set(item) - {"kind", "target", "note", "at"})
+        if unknown:
+            raise ConfigError("%s: unknown keys: %s" % (where, ", ".join(unknown)))
+        kind, target = item.get("kind"), item.get("target")
+        if kind not in EFFECT_KINDS:
+            raise ConfigError("%s.kind must be one of %s" % (where, list(EFFECT_KINDS)))
+        if not isinstance(target, str) or not target.strip():
+            raise ConfigError("%s.target must be a non-empty string" % where)
+        out.append({"kind": kind, "target": target.strip(),
+                    "note": str(item.get("note") or ""), "at": str(item.get("at") or "")})
+    return {"authorized": out}
+
+
 def _analyst(value):
     """The analyst is opt-in: absent or disabled means the verifier is not registered at all,
     so a task naming it fails as an unknown verifier instead of passing unchecked."""
@@ -205,6 +243,7 @@ def load_config(path_or_dict):
     cfg["extra_workers"] = _extra_workers(cfg["extra_workers"])
     cfg["verifiers"] = _verifiers(cfg["verifiers"])
     cfg["analyst"] = _analyst(cfg["analyst"])
+    cfg["effects"] = _effects(cfg["effects"])
     base = os.path.abspath(cfg["base_dir"])
     cfg["base_dir"] = base
     cfg["db_path"] = os.path.join(base, "db", "state.db")
@@ -409,7 +448,9 @@ class Service:
                 elif (not isinstance(requires, list) or not requires
                       or not all(isinstance(r, str) and r for r in requires)):
                     raise ValueError("'requires' must be a non-empty list of strings")
-                acceptance = RESULT_ACCEPTANCE
+                # The model result schema (which requires a "model" key) only fits a model
+                # worker; a process worker returns whatever its program returns.
+                acceptance = RESULT_ACCEPTANCE if "llm" in requires else {"verifier": "accept"}
                 if "expected_answer" in doc:
                     payload["expected_answer"] = doc["expected_answer"]
                     acceptance = {"verifier": "callable", "name": "expected_answer"}
@@ -418,6 +459,20 @@ class Service:
                 elif doc.get("verifier"):
                     acceptance = {"verifier": str(doc["verifier"])}
                 attempts = int(doc.get("max_attempts") or self.cfg["max_attempts"])
+                effect = doc.get("effect")
+                if effect is not None:
+                    if not isinstance(effect, dict):
+                        raise ValueError("'effect' must be an object")
+                    kind, target = effect.get("kind"), effect.get("target")
+                    if kind not in EFFECT_KINDS:
+                        raise ValueError("effect.kind must be one of %s" % list(EFFECT_KINDS))
+                    if not isinstance(target, str) or not target.strip():
+                        raise ValueError("effect.target must be a non-empty string")
+                    allowed = any(a["kind"] == kind and a["target"] == target.strip()
+                                  for a in self.cfg["effects"]["authorized"])
+                    if not allowed:
+                        raise ValueError("effect not authorized: %s on %s" % (kind, target))
+                    payload["effect"] = {"kind": kind, "target": target.strip()}
             except (OSError, ValueError, TypeError) as e:
                 try:
                     self._reject(path, str(e))
@@ -426,9 +481,19 @@ class Service:
                 continue
             existed = self._exists(tid)
             if not existed:
-                self.orch.submit(payload, requires=requires, acceptance=acceptance,
-                                 attempt_timeout=self.cfg["attempt_timeout"],
-                                 max_attempts=attempts, idem_key="inbox:" + tid, task_id=tid)
+                # An effect task is identified by the effect itself, not by the inbox
+                # file: two submissions of the same effect must not produce two effects.
+                if "effect" in payload:
+                    idem = "effect:%s:%s" % (payload["effect"]["kind"], payload["effect"]["target"])
+                else:
+                    idem = "inbox:" + tid
+                result = self.orch.submit(payload, requires=requires, acceptance=acceptance,
+                                          attempt_timeout=self.cfg["attempt_timeout"],
+                                          max_attempts=attempts, idem_key=idem, task_id=tid)
+                if not getattr(result, "created", True):
+                    self._reject(path, "effect already delivered by task %s"
+                                 % getattr(result, "task_id", "?"))
+                    continue
                 self.accepted_this_run += 1
                 n += 1
             os.replace(path, os.path.join(self.cfg["inbox"], "accepted", name))
