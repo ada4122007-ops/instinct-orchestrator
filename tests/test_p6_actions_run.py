@@ -38,6 +38,21 @@ class Base(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.d, ignore_errors=True)
 
+    def run_service(self):
+        ar.prepare(self.state, self.queue, self.config)
+        with open(self.config) as f:
+            cfg = json.load(f)
+        cfg["model"] = "mock"          # the tests never touch a provider
+        cfg["max_run_seconds"] = 60
+        with open(self.config, "w") as f:
+            json.dump(cfg, f)
+        started = time.time()
+        r = subprocess.run([sys.executable, "-m", "orchestrator.service", self.config],
+                           cwd=ROOT, env=env(), stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr.decode()[-2000:])
+        return started
+
     def put(self, name, doc):
         with open(os.path.join(self.queue, name), "w") as f:
             if isinstance(doc, str):
@@ -94,21 +109,6 @@ class TestPrepare(Base):
 
 
 class TestReport(Base):
-    def run_service(self):
-        ar.prepare(self.state, self.queue, self.config)
-        with open(self.config) as f:
-            cfg = json.load(f)
-        cfg["model"] = "mock"          # the tests never touch a provider
-        cfg["max_run_seconds"] = 60
-        with open(self.config, "w") as f:
-            json.dump(cfg, f)
-        started = time.time()
-        r = subprocess.run([sys.executable, "-m", "orchestrator.service", self.config],
-                           cwd=ROOT, env=env(), stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, timeout=120)
-        self.assertEqual(r.returncode, 0, r.stderr.decode()[-2000:])
-        return started
-
     def test_clean_run_passes(self):
         self.put("ok.json", {"prompt": "what is 2+2", "id": "t-ok", "expected_answer": "what is 2+2"})
         started = self.run_service()
@@ -147,6 +147,33 @@ class TestReport(Base):
         self.assertIn("non-empty 'prompt'", text)
 
 
+class TestCheckpoint(Base):
+    """The state branch is the only copy of the database: prove it is sound before saving."""
+
+    def test_no_database_yet_is_fine(self):
+        ok, message = ar.checkpoint(self.state)
+        self.assertTrue(ok)
+        self.assertIn("no database", message)
+
+    def test_a_real_database_passes(self):
+        self.put("ok.json", {"prompt": "hello", "id": "t-ok"})
+        self.run_service()
+        ok, message = ar.checkpoint(self.state)
+        self.assertTrue(ok, message)
+        self.assertEqual(message, "database ok")
+        self.assertEqual(ar.main(["checkpoint", "--state", self.state]), 0)
+
+    def test_a_corrupt_database_fails_the_check(self):
+        dbdir = os.path.join(self.state, "data", "db")
+        os.makedirs(dbdir)
+        with open(os.path.join(dbdir, "state.db"), "wb") as f:
+            f.write(b"this is not a sqlite database" * 10)
+        ok, message = ar.checkpoint(self.state)
+        self.assertFalse(ok)
+        self.assertIn("database", message)
+        self.assertEqual(ar.main(["checkpoint", "--state", self.state]), 1)
+
+
 class TestDeployedWorkflow(Base):
     """The workflow file is the deployment; a quiet edit to it must not pass the suite."""
 
@@ -172,6 +199,8 @@ class TestDeployedWorkflow(Base):
         self.assertIn("git archive", self.text)
         self.assertIn("git push --force origin", self.text)
         self.assertIn("if: always()", self.text)          # state is saved even when the run failed
+        self.assertIn("orchestrator.actions_run checkpoint", self.text)
+        self.assertIn("steps.dbcheck.outcome == 'success'", self.text)
 
     def test_the_queue_is_declared_and_valid(self):
         qdir = os.path.join(ROOT, "queue")

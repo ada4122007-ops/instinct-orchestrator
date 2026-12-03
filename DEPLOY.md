@@ -188,3 +188,20 @@ Under the $12, with about 400 minutes spare. A longer cadence is the lever: ever
 6. **Turn it off**: Actions > orchestrator-scheduled > "Disable workflow". The state branch
    keeps the last state; nothing else needs cleaning up.
 
+### A second opinion
+
+The design was sent to Gemini (free tier, one call) before it was called done, and one finding
+was acted on: a run killed mid-write could have committed a corrupt database to the state
+branch, so the save step now verifies the database first (`checkpoint`) and keeps the previous
+snapshot when it fails. The rest of the review was declined with reasons. Both are recorded in
+`docs/actions-deploy-review.md`.
+
+### What this deployment is not
+
+The `schedule` trigger is best effort: GitHub delays scheduled runs under load and drops them on
+a repository with no activity for 60 days. That is why the queue push is the primary path and
+the schedule is the safety net: every run drains everything waiting, so a delayed fire costs
+time, not work. There is no always-on daemon: a task waits for the next run (immediately on a
+push, otherwise within the hour). For work that must start within seconds, `deploy/install.sh`
+on a machine that stays on is the shape to use.
+

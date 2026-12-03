@@ -119,6 +119,31 @@ def prepare(state_dir, queue_dir, config_out, max_run_seconds=900, workers=1):
     return out
 
 
+def checkpoint(state_dir):
+    """Make the database safe to commit: fold the write-ahead log in and prove it is sound.
+
+    A run that is killed mid-write can leave a journal that a later process cannot open. The
+    state branch is the only copy, so a corrupt database is not committed: the check fails
+    and the previous snapshot stays. Returns (ok, message).
+    """
+    db = os.path.join(data_dir(state_dir), "db", "state.db")
+    if not os.path.exists(db):
+        return True, "no database yet"
+    import sqlite3
+    try:
+        conn = sqlite3.connect(db, timeout=10)
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            row = conn.execute("PRAGMA quick_check").fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error as e:
+        return False, "database unreadable: %s" % e
+    if not row or row[0] != "ok":
+        return False, "database failed its integrity check: %s" % (row[0] if row else "no result")
+    return True, "database ok"
+
+
 def _read_json(path):
     try:
         with open(path) as f:
@@ -249,6 +274,8 @@ def main(argv=None):
                    help="epoch seconds the run started; a failure at or after it is new")
     r.add_argument("--summary", default=None, help="append markdown to this file ($GITHUB_STEP_SUMMARY)")
     r.add_argument("--json", action="store_true")
+    c = sub.add_parser("checkpoint", help="fold the WAL in and verify the state database before saving it")
+    c.add_argument("--state", required=True)
     args = ap.parse_args(argv)
     if args.cmd == "prepare":
         out = prepare(args.state, args.queue, args.config_out,
@@ -265,6 +292,10 @@ def main(argv=None):
             for item in out["invalid"]:
                 print("INVALID: %s (%s)" % (item["file"], item["reason"]))
         return 0 if not out["invalid"] else 2
+    if args.cmd == "checkpoint":
+        ok, message = checkpoint(args.state)
+        print(("ok: " if ok else "FAILED: ") + message)
+        return 0 if ok else 1
     if args.cmd == "report":
         code, text, _md = report(args.state, since=args.since, summary_path=args.summary)
         if args.json:

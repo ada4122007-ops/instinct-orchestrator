@@ -92,8 +92,13 @@ jobs:
           done
           echo "no key in the log"
 
-      - name: Save state to ${{ env.STATE_BRANCH }}
+      - name: Check the state database before saving it
+        id: dbcheck
         if: always()
+        run: python3 -m orchestrator.actions_run checkpoint --state "$STATE_DIR"
+
+      - name: Save state to ${{ env.STATE_BRANCH }}
+        if: always() && steps.dbcheck.outcome == 'success'
         run: |
           set -eu
           if [ ! -d "$STATE_DIR/data" ]; then
