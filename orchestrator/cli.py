@@ -116,10 +116,19 @@ def cmd_run(args):
         kwargs["retry_policy"] = RetryPolicy(base=args.backoff_base, max_delay=args.backoff_max)
     if getattr(args, "allow_spec_command_verifier", False):
         kwargs["allow_spec_command_verifier"] = True
-    if args.verifier_command:
+    eng = None
+    if args.verifier_command or getattr(args, "verifier_prose_model", None):
         eng = VerificationEngine()
+    if args.verifier_command:
         from .verification import CommandVerifier
         eng.register(CommandVerifier(args.verifier_command, timeout=args.verifier_timeout))
+    if getattr(args, "verifier_prose_model", None):
+        # Opt-in twice: this flag, and a spec whose acceptance names "prose". A run
+        # that does neither spends no model quota on verification.
+        from .modelclient import GeminiModelClient
+        from .verification import ProseVerifier
+        eng.register(ProseVerifier(GeminiModelClient(model=args.verifier_prose_model)))
+    if eng is not None:
         kwargs["verification"] = eng
     orch = Orchestrator(args.db, **kwargs)
     # Shutdown policy: bounded inspection runs (--once/--max-ticks/--duration)
@@ -202,6 +211,10 @@ def main(argv=None):
     s.add_argument("--backoff-base", type=float)
     s.add_argument("--backoff-max", type=float, default=60.0)
     s.add_argument("--verifier-command", nargs="+")
+    s.add_argument("--verifier-prose-model", metavar="MODEL",
+                   help="enable the model-backed prose check for specs whose acceptance "
+                        "names verifier='prose', using this free-tier model name "
+                        "(e.g. gemini-3.1-flash-lite). Off by default.")
     s.add_argument("--allow-spec-command-verifier", action="store_true",
                    help="run acceptance.verifier='command' argv taken from a task spec; "
                         "off by default because any submitter could then choose the program")
