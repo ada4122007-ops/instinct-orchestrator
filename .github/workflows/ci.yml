@@ -1,6 +1,8 @@
 name: tests
 on:
   push:
+    branches-ignore:
+      - orchestrator-state   # the deployment's state snapshot, not source
   pull_request:
 jobs:
   unittest:

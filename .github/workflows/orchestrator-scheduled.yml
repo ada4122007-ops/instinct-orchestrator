@@ -1,0 +1,137 @@
+name: orchestrator-scheduled
+# The orchestrator service deployed as a scheduled run, at zero cost.
+# One run = one drain: the service answers everything waiting and exits (exit_when_idle).
+# State (the task database, results and heartbeat) lives on the orchestrator-state branch,
+# restored before the run and saved after it, so a run never depends on the runner keeping
+# anything. The queue is declared in queue/*.json in this repository, and submission is
+# idempotent by task id, so a repeated or overlapping run cannot duplicate a task.
+# Full notes and the failure runbook: DEPLOY.md section 10.
+on:
+  schedule:
+    - cron: "47 * * * *"
+  push:
+    paths:
+      - "queue/**"
+      - ".github/workflows/orchestrator-scheduled.yml"
+  workflow_dispatch:
+permissions:
+  contents: write      # push the state branch
+  actions: read
+concurrency:
+  group: orchestrator-service
+  cancel-in-progress: false   # never two drains at once; the next one waits
+jobs:
+  drain:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      STATE_BRANCH: orchestrator-state
+      MAX_RUN_SECONDS: "600"
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the model key
+        run: |
+          if [ -z "$GEMINI_API_KEY" ] && [ -z "$GROQ_API_KEY" ] && [ -z "$OPENROUTER_API_KEY" ]; then
+            echo "::error::No model key is set. Add GEMINI_API_KEY under Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+          python3 --version
+
+      - name: Restore state from ${{ env.STATE_BRANCH }}
+        run: |
+          set -eu
+          STATE_DIR="$RUNNER_TEMP/orchestrator-state"
+          echo "STATE_DIR=$STATE_DIR" >> "$GITHUB_ENV"
+          echo "CONFIG=$RUNNER_TEMP/config.json" >> "$GITHUB_ENV"
+          echo "LOG=$RUNNER_TEMP/service.log" >> "$GITHUB_ENV"
+          mkdir -p "$STATE_DIR"
+          if git fetch --depth 1 origin "refs/heads/$STATE_BRANCH:refs/remotes/origin/$STATE_BRANCH" 2>/dev/null; then
+            git archive "origin/$STATE_BRANCH" | tar -x -C "$STATE_DIR"
+            echo "restored $(du -sh "$STATE_DIR" | cut -f1) of state from $STATE_BRANCH"
+          else
+            echo "::notice::no $STATE_BRANCH branch yet: this run starts from empty state"
+          fi
+
+      - name: Prepare the run (config + declarative queue)
+        run: |
+          python3 -m orchestrator.actions_run prepare --state "$STATE_DIR" --queue queue \
+            --config-out "$CONFIG" --max-run-seconds "$MAX_RUN_SECONDS"
+
+      - name: Drain the queue
+        run: |
+          set -o pipefail
+          echo "ORCH_RUN_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
+          rc=0
+          python3 -m orchestrator.service "$CONFIG" 2>&1 | tee "$LOG" || rc=$?
+          echo "ORCH_SERVICE_EXIT=$rc" >> "$GITHUB_ENV"
+          echo "service exited rc=$rc"
+
+      - name: Health and results
+        if: always()
+        run: |
+          rc=0
+          python3 -m orchestrator.actions_run report --state "$STATE_DIR" \
+            --since "${ORCH_RUN_STARTED_AT:-0}" --summary "$GITHUB_STEP_SUMMARY" || rc=$?
+          echo "ORCH_REPORT_EXIT=$rc" >> "$GITHUB_ENV"
+          python3 -m orchestrator.status --config "$CONFIG" >> "$GITHUB_STEP_SUMMARY" 2>&1 || true
+          echo "report exit $rc"
+
+      - name: Check no key reached the log
+        if: always()
+        run: |
+          for name in GEMINI_API_KEY GROQ_API_KEY OPENROUTER_API_KEY; do
+            value=$(printenv "$name" || true)
+            if [ -n "$value" ] && [ -f "$LOG" ] && grep -qF -- "$value" "$LOG"; then
+              echo "::error::$name appears in the service log"
+              exit 1
+            fi
+          done
+          echo "no key in the log"
+
+      - name: Save state to ${{ env.STATE_BRANCH }}
+        if: always()
+        run: |
+          set -eu
+          if [ ! -d "$STATE_DIR/data" ]; then
+            echo "::warning::no state directory to save"
+            exit 0
+          fi
+          export GIT_INDEX_FILE="$RUNNER_TEMP/state.index"
+          export GIT_AUTHOR_NAME="orchestrator-bot"
+          export GIT_AUTHOR_EMAIL="orchestrator-bot@users.noreply.github.com"
+          export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME"
+          export GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+          git --work-tree="$STATE_DIR" add -A
+          tree=$(git write-tree)
+          stamp=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+          commit=$(git commit-tree "$tree" -m "state: ${stamp} (run ${GITHUB_RUN_ID})")
+          git push --force origin "$commit:refs/heads/$STATE_BRANCH"
+          echo "saved state ${commit} to $STATE_BRANCH"
+
+      - name: Keep the results and the log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: orchestrator-run-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/orchestrator-state/data/results
+            ${{ runner.temp }}/service.log
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Fail the run when the service or its report failed
+        if: always()
+        run: |
+          echo "service exit ${ORCH_SERVICE_EXIT:-?}, report exit ${ORCH_REPORT_EXIT:-?}"
+          if [ "${ORCH_SERVICE_EXIT:-1}" != "0" ]; then
+            echo "::error::the service exited non-zero; see the log and DEPLOY.md section 10"
+            exit 1
+          fi
+          if [ "${ORCH_REPORT_EXIT:-1}" != "0" ]; then
+            echo "::error::the run report found a problem; see the run summary"
+            exit 1
+          fi

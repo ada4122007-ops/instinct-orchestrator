@@ -1,0 +1,6 @@
+{
+  "id": "queue-17-times-3",
+  "prompt": "What is 17 times 3? Reply with the number only.",
+  "expected_answer": "51",
+  "max_attempts": 2
+}
