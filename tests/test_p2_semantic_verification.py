@@ -111,6 +111,51 @@ class TestSemanticKinds(unittest.TestCase):
         self.assertFalse(r.passed)
 
 
+class TestPrecedenceAndComputedClaims(unittest.TestCase):
+    """The three limits the first version stated, closed."""
+
+    # 1. precedence: 2 + 3 * 4 is 14, not 20
+    def test_multiplication_binds_tighter_than_addition(self):
+        right = engine_result({"verifier": "semantic", "kind": "arithmetic"},
+                              "what is 2 + 3 * 4?", {"answer": "14"})
+        self.assertTrue(right.passed, right.reasons)
+        wrong = engine_result({"verifier": "semantic", "kind": "arithmetic"},
+                              "what is 2 + 3 * 4?", {"answer": "20"})
+        self.assertFalse(wrong.passed, "left-to-right reading was accepted as arithmetic")
+
+    # 1b. parentheses override precedence
+    def test_parentheses_override_precedence(self):
+        r = engine_result({"verifier": "semantic", "kind": "arithmetic"},
+                          "what is (2 + 3) * 4?", {"answer": "20"})
+        self.assertTrue(r.passed, r.reasons)
+
+    # 1c. a false equation in the answer fails even beside the right total
+    def test_a_false_equation_in_the_answer_fails(self):
+        r = engine_result({"verifier": "semantic", "kind": "arithmetic"},
+                          "what is 2 + 3 * 4?",
+                          {"answer": "2 + 3 * 4 = 20, so 14"})
+        self.assertFalse(r.passed, "a false equation was accepted because the total was right")
+
+    # 2. a computed number is supported when it is the result of an operation
+    def test_claims_accepts_a_computed_number(self):
+        r = engine_result({"verifier": "semantic", "kind": "claims"},
+                          "what is 17 * 23?", {"answer": "391"})
+        self.assertTrue(r.passed, r.reasons)
+
+    # 2b. an extracted number is supported because it is in the payload
+    def test_claims_accepts_an_extracted_number(self):
+        r = engine_result({"verifier": "semantic", "kind": "claims"},
+                          "items shipped: 12", {"answer": "12 items shipped"})
+        self.assertTrue(r.passed, r.reasons)
+
+    # 2c. an invented number is still refused
+    def test_claims_still_refuses_an_invented_number(self):
+        r = engine_result({"verifier": "semantic", "kind": "claims"},
+                          "items shipped: 12", {"answer": "42 items shipped"})
+        self.assertFalse(r.passed, "an invented number was accepted")
+        self.assertIn("42", " ".join(r.reasons))
+
+
 class TestSemanticGate(Base):
     """The end-to-end property: a wrong answer cannot reach completed."""
 

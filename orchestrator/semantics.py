@@ -19,14 +19,15 @@ Three kinds, one per task type that needs it:
     a different value is a historical error, not a different opinion.
 
 ``claims``
-    Every number or date the answer asserts must be supported by the payload or by
-    the reference facts. This is the strict kind: an answer that derives a new
-    number fails it unless that number is in the payload or the facts, which is why
-    it is chosen per task type and not by default.
+    Every number or date the answer asserts must be supported: either it is in the
+    payload, or it is the result of an operation on numbers that are. A correct
+    derived answer therefore passes and an invented number still fails.
 
 ``none``
     The task type does not need a semantic check. Recorded as such rather than
     silently passing as if something had checked it.
+
+Arithmetic follows real precedence, parentheses included: 2 + 3 * 4 is 14.
 
 Pure functions, standard library only, no model calls: a semantic verifier must
 cost nothing and give the same answer twice.
@@ -84,77 +85,99 @@ def _tokens(text):
 
 def _percent_of(tokens, i):
     """'20 % of 50' at position i -> (Decimal('10'), next_index) or (None, i)."""
-    if i + 4 >= len(tokens) + 1:
+    if i >= len(tokens):
         return None, i
     if tokens[i].endswith("%") or (i + 1 < len(tokens) and tokens[i + 1] == "%"):
         pct = to_decimal(tokens[i].rstrip("%"))
         j = i + 1 if tokens[i].endswith("%") else i + 2
         if pct is not None and j + 1 < len(tokens) and tokens[j].lower() == "of":
-            base = to_decimal(tokens[j + 1])
+            base, after = _parse_factor(tokens, j + 1)
             if base is not None:
-                return (pct / Decimal(100)) * base, j + 2
+                return (pct / Decimal(100)) * base, after
     return None, i
 
 
-def expressions_in(text):
-    """Arithmetic expressions found in text, as source strings, in order.
+_ADD_OPS = ("+", "-", "−", "–")
+_MUL_OPS = ("*", "x", "X", "×", "·", "/", "÷", "\\")
 
-    Handles a single binary operation and left-to-right chains of them
-    (2 + 3 * 4 is read as (2 + 3) * 4, which is stated in the reason text when it
-    matters), percentages of a number, and an optional trailing '= value' which is
-    kept separately by equations_in().
+
+def _parse_factor(tokens, i):
+    """A number, a parenthesised expression, a percentage of something, or a
+    negated factor. Returns (value, next_index) or (None, i)."""
+    if i >= len(tokens):
+        return None, i
+    tok = tokens[i]
+    if tok in _ADD_OPS:                       # unary sign
+        v, j = _parse_factor(tokens, i + 1)
+        if v is None:
+            return None, i
+        return (-v if tok in ("-", "−", "–") else v), j
+    if tok == "(":
+        v, j = _parse_expression(tokens, i + 1)
+        if v is not None and j < len(tokens) and tokens[j] == ")":
+            return v, j + 1
+        return None, i
+    pct, j = _percent_of(tokens, i)
+    if pct is not None:
+        return pct, j
+    d = to_decimal(tok)
+    return (None, i) if d is None else (d, i + 1)
+
+
+def _parse_term(tokens, i):
+    value, i = _parse_factor(tokens, i)
+    if value is None:
+        return None, i
+    while i < len(tokens) and tokens[i] in _MUL_OPS:
+        rhs, j = _parse_factor(tokens, i + 1)
+        if rhs is None:
+            break
+        if tokens[i] in ("/", "÷", "\\"):
+            if rhs == 0:
+                break
+            value = value / rhs
+        else:
+            value = value * rhs
+        i = j
+    return value, i
+
+
+def _parse_expression(tokens, i):
+    """Add and subtract terms; each term multiplies and divides factors. This is the
+    precedence that arithmetic actually has, so 2 + 3 * 4 is 14 and not 20."""
+    value, i = _parse_term(tokens, i)
+    if value is None:
+        return None, i
+    while i < len(tokens) and tokens[i] in _ADD_OPS:
+        rhs, j = _parse_term(tokens, i + 1)
+        if rhs is None:
+            break
+        value = value + rhs if tokens[i] == "+" else value - rhs
+        i = j
+    return value, i
+
+
+def _has_operator(tokens):
+    return any(t in _ADD_OPS or t in _MUL_OPS or t == "%" or t in ("(", ")") for t in tokens)
+
+
+def expressions_in(text):
+    """Arithmetic expressions in text, as (source, value), in order.
+
+    Precedence is real precedence, parentheses included: 2 + 3 * 4 is 14, and
+    (2 + 3) * 4 is 20. A run is only an expression when it contains an operator.
     """
     found = []
     tokens = _tokens(text)
     i = 0
     while i < len(tokens):
-        pct_value, after = _percent_of(tokens, i)
-        if pct_value is not None:
-            start = i
-            i = after
-            # a percentage of a number may continue into a chain
-            value = pct_value
-            src = " ".join(tokens[start:i])
-            while i + 1 < len(tokens) and tokens[i] in _OPS and to_decimal(tokens[i + 1]) is not None:
-                nxt = to_decimal(tokens[i + 1])
-                value = _apply(value, tokens[i], nxt)
-                src += " %s %s" % (tokens[i], tokens[i + 1])
-                i += 2
-            found.append((src, value))
+        value, j = _parse_expression(tokens, i)
+        if value is not None and j > i and _has_operator(tokens[i:j]):
+            found.append((" ".join(tokens[i:j]), value))
+            i = j
             continue
-        if to_decimal(tokens[i]) is not None and i + 2 < len(tokens) + 1:
-            if i + 2 < len(tokens) and tokens[i + 1] in _OPS and to_decimal(tokens[i + 2]) is not None:
-                value = _apply(to_decimal(tokens[i]), tokens[i + 1], to_decimal(tokens[i + 2]))
-                src = "%s %s %s" % (tokens[i], tokens[i + 1], tokens[i + 2])
-                j = i + 3
-                while j + 1 < len(tokens) and tokens[j] in _OPS and to_decimal(tokens[j + 1]) is not None:
-                    value = _apply(value, tokens[j], to_decimal(tokens[j + 1]))
-                    src += " %s %s" % (tokens[j], tokens[j + 1])
-                    j += 2
-                if value is not None:
-                    found.append((src, value))
-                i = j
-                continue
         i += 1
     return found
-
-
-def _apply(left, op, right):
-    if left is None or right is None:
-        return None
-    o = _OPS.get(op)
-    try:
-        if o == "+":
-            return left + right
-        if o == "-":
-            return left - right
-        if o == "*":
-            return left * right
-        if o == "/":
-            return None if right == 0 else left / right
-    except (ArithmeticError, InvalidOperation):
-        return None
-    return None
 
 
 def equations_in(text):
@@ -162,18 +185,20 @@ def equations_in(text):
     out = []
     tokens = _tokens(text)
     for idx, tok in enumerate(tokens):
-        if tok != "=":
+        if tok != "=" or idx + 1 >= len(tokens):
             continue
-        stated = to_decimal(tokens[idx + 1]) if idx + 1 < len(tokens) else None
+        stated = to_decimal(tokens[idx + 1])
         if stated is None:
             continue
-        left_tokens = tokens[max(0, idx - 3):idx]
-        for k in range(len(left_tokens) - 2):
-            a, op, b = left_tokens[k], left_tokens[k + 1], left_tokens[k + 2]
-            if to_decimal(a) is not None and op in _OPS and to_decimal(b) is not None:
-                computed = _apply(to_decimal(a), op, to_decimal(b))
-                if computed is not None:
-                    out.append(("%s %s %s" % (a, op, b), computed, stated))
+        # the longest expression that ends exactly at the '=': earliest start wins
+        best = None
+        for start in range(max(0, idx - 9), idx):
+            value, j = _parse_expression(tokens, start)
+            if value is not None and j == idx and _has_operator(tokens[start:j]):
+                best = (" ".join(tokens[start:j]), value)
+                break
+        if best is not None:
+            out.append((best[0], best[1], stated))
     return out
 
 
@@ -234,22 +259,60 @@ def check_reference(answer, facts, window=60, tolerance=1e-9):
     return True, ["no reference fact was contradicted by the answer"]
 
 
+def _payload_values(payload):
+    """Numbers in the payload, and the numbers they compute to.
+
+    Two kinds of support, because an answer can state a number in two ways:
+    * extracted - the number is in the payload, so it must match one of these;
+    * computed  - the number is the result of an operation on payload numbers,
+                  which is checked by trying the operation, not by trusting the
+                  answer's own arithmetic.
+    """
+    text = str(payload or "")
+    direct = numbers_in(text)
+    derived = [v for _, v in expressions_in(text)]
+    if len(direct) <= MAX_PAIRWISE_NUMBERS:
+        for a in direct:
+            for b in direct:
+                derived.extend([a + b, a - b, a * b])
+                if b != 0:
+                    derived.append(a / b)
+    return direct, derived
+
+
+MAX_PAIRWISE_NUMBERS = 64
+
+
 def check_claims(answer, payload, facts=None, tolerance=1e-9):
-    """(passed, reasons): every number the answer asserts must be supported."""
-    supported = numbers_in(str(payload or ""))
+    """(passed, reasons): every number the answer asserts must be supported.
+
+    A number is supported when it is in the payload (extracted) or when it is the
+    result of an operation on payload numbers (computed), so a correct derived
+    answer passes and an invented one still fails.
+    """
+    supported_direct, supported_derived = _payload_values(payload)
     for accepted in (facts or {}).values():
         for a in (accepted if isinstance(accepted, (list, tuple)) else [accepted]):
             d = to_decimal(a)
             if d is not None:
-                supported.append(d)
+                supported_direct.append(d)
     asserted = numbers_in(answer)
     if not asserted:
         return True, ["the answer asserts no number"]
-    unsupported = [n for n in asserted if not any(close(n, s, tolerance) for s in supported)]
+    extracted, computed, unsupported = [], [], []
+    for n in asserted:
+        if any(close(n, s, tolerance) for s in supported_direct):
+            extracted.append(n)
+        elif any(close(n, s, tolerance) for s in supported_derived):
+            computed.append(n)
+        else:
+            unsupported.append(n)
     if unsupported:
-        return False, ["the answer asserts %s, which the payload and the reference facts do not support"
+        return False, ["the answer asserts %s, which is neither in the payload nor a "
+                       "result of an operation on the payload's numbers"
                        % ", ".join(_fmt(n) for n in unsupported[:4])]
-    return True, ["every number the answer asserts is supported by the payload or the facts"]
+    return True, ["%d number(s) extracted from the payload, %d computed from it"
+                  % (len(extracted), len(computed))]
 
 
 def _fmt(d):
