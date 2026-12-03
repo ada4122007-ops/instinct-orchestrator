@@ -459,6 +459,8 @@ def _run(env, api, client, out, reviewer_client, claims):
     api = api or GitHubAPI(cfg["token"], cfg["repo"], cfg["api_url"])
     claims["api"] = api
     errors = 0
+    processed = 0       # issues this run tried to answer
+    failed = 0          # issues this run left unanswered
     try:
         issues = _list_issues(api, cfg)
     except GitHubError as e:
@@ -606,12 +608,21 @@ def _run(env, api, client, out, reviewer_client, claims):
                     result = json.load(f)
             errors += _publish(api, number, result, model_name, out, prior[number], cfg["max_runs"],
                                    cfg["retry_cooldown_minutes"])
+            processed += 1
+            if result.get("status") != "completed":
+                failed += 1
     finally:
         shutil.rmtree(base, ignore_errors=True)
     delta = {k: REVIEW_PATHS[k] - paths0.get(k, 0) for k in ("first", "repair", "unstructured")}
     if sum(delta.values()):
         out("reviewer verdict parse paths this run: first=%d repair=%d unstructured=%d"
             % (delta["first"], delta["repair"], delta["unstructured"]))
+    if processed and failed == processed:
+        # Every issue this run tried to answer failed. The workflow used to exit 0 here,
+        # so a total outage (no model reachable, every provider rejecting the key) showed
+        # up as a green run and nobody was told. Red is the alert.
+        out("all %d issue(s) processed this run failed: no answer was produced" % processed)
+        return 1
     return 1 if errors else 0
 
 

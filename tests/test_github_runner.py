@@ -196,7 +196,8 @@ class TestFailurePath(Base):
     def test_model_failure_comments_kind_and_leaves_open(self):
         api = FakeAPI()
         api.add(1)
-        self.assertEqual(self.go(api, MockModelClient(default="not json at all")), 0, self.log)
+        # a run where the only issue failed is red, and the issue is still left open
+        self.assertEqual(self.go(api, MockModelClient(default="not json at all")), 1, self.log)
         body = api.comments_by[1][0]["body"]
         self.assertIn("status=failed", body)
         self.assertIn("malformed_output", body)
@@ -239,7 +240,7 @@ class TestFailurePath(Base):
         for n in (1, 2):
             self.assertIn("timeout", api.comments_by[n][0]["body"])
             self.assertEqual(api.issues[n]["state"], "open")
-        self.assertEqual(rc, 0)
+        self.assertEqual(rc, 1)      # every issue failed: the run is not green
 
     def test_post_failure_is_loud_and_does_not_close(self):
         api = FakeAPI()
