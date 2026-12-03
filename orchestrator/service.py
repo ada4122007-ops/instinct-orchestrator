@@ -20,7 +20,9 @@ Config (JSON; every key optional except paths default under ``base_dir``):
     gemini_models       ordered list (or env GEMINI_MODELS, comma separated): fall back to the next
                         model on a retryable failure. Default chain: DEFAULT_MODEL_CHAIN.
     extra_workers       list of non-model workers, each run as a separate process:
-                        {"id", "capabilities", "command", "max_concurrency", "env_allow"}.
+                        {"id", "capabilities", "command", "max_concurrency", "env_allow",
+                        "auth_key_env"}: auth_key_env names the environment variable holding
+                        that worker's key, which signs its spec and its result.
                         A task that requires one of these capabilities is dispatched to it instead
                         of a model worker, so real work (a CLI agent, a build, a script) can run
                         behind the same queue, leases and verification as everything else.
@@ -117,7 +119,8 @@ def _extra_workers(value):
         where = "extra_workers[%d]" % i
         if not isinstance(item, dict):
             raise ConfigError("%s must be an object" % where)
-        unknown = sorted(set(item) - {"id", "capabilities", "command", "max_concurrency", "env_allow"})
+        unknown = sorted(set(item) - {"id", "capabilities", "command", "max_concurrency",
+                                      "env_allow", "auth_key_env"})
         if unknown:
             raise ConfigError("%s: unknown keys: %s" % (where, ", ".join(unknown)))
         wid = item.get("id")
@@ -136,8 +139,11 @@ def _extra_workers(value):
         env = item.get("env_allow")
         if env is not None:
             env = _str_list(env, where + ".env_allow")
+        key_env = item.get("auth_key_env")
+        if key_env is not None and (not isinstance(key_env, str) or not key_env):
+            raise ConfigError("%s.auth_key_env must be an environment variable name" % where)
         out.append({"id": wid, "capabilities": caps, "command": cmd,
-                    "max_concurrency": mc, "env_allow": env})
+                    "max_concurrency": mc, "env_allow": env, "auth_key_env": key_env})
     return out
 
 
@@ -414,6 +420,12 @@ class Service:
             kwargs = {}
             if w["env_allow"] is not None:
                 kwargs["env_allow"] = w["env_allow"]
+            if w.get("auth_key_env"):
+                key = (os.environ.get(w["auth_key_env"]) or "").strip()
+                if len(key) < 8:
+                    raise ConfigError("worker %r: %s is missing or shorter than 8 characters"
+                                      % (w["id"], w["auth_key_env"]))
+                kwargs["auth_key"] = key
             self.orch.register_worker(w["id"], capabilities=w["capabilities"],
                                       max_concurrency=w["max_concurrency"],
                                       runner=ProcessRunner(w["command"], **kwargs))

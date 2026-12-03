@@ -24,7 +24,7 @@ import sys
 import threading
 import time
 
-from . import models, policy
+from . import models, workerlib, policy
 
 # HOME is deliberately absent: inheriting it handed every worker the operator's
 # dotfiles, ~/.ssh, ~/.config/gh and anything else living in the real home. A worker
@@ -215,7 +215,8 @@ class ProcessRunner(Runner):
     name = "process"
 
     def __init__(self, command, *, env_allow=None, keep_artifacts=False, heartbeat_grace=0.0,
-                 max_log_bytes=DEFAULT_MAX_LOG_BYTES, max_result_bytes=DEFAULT_MAX_RESULT_BYTES):
+                 max_log_bytes=DEFAULT_MAX_LOG_BYTES, max_result_bytes=DEFAULT_MAX_RESULT_BYTES,
+                 auth_key=None):
         if isinstance(command, str) or not command:
             raise TypeError("command must be a non-empty list")
         self.command = [str(c) for c in command]
@@ -224,6 +225,7 @@ class ProcessRunner(Runner):
         self.heartbeat_grace = float(heartbeat_grace)
         self.max_log_bytes = int(max_log_bytes)
         self.max_result_bytes = int(max_result_bytes)
+        self.auth_key = auth_key.encode() if isinstance(auth_key, str) else auth_key
         self._files = {}
 
     def _env(self):
@@ -236,6 +238,10 @@ class ProcessRunner(Runner):
         worker's own workdir so tools that need a home have a writable one that
         holds nothing of the operator's."""
         env = self._env()
+        if self.auth_key:
+            # The worker verifies the spec and signs its result with this; it is handed
+            # over in the environment, never in the spec the payload could influence.
+            env["ORCH_WORKER_KEY"] = self.auth_key.decode()
         if ctx.workdir:
             env.setdefault("HOME", ctx.workdir)
         return env
@@ -256,6 +262,8 @@ class ProcessRunner(Runner):
             "max_result_bytes": self.max_result_bytes,
             "priority": ctx.spec.priority,
         }
+        if self.auth_key:
+            spec = workerlib.sign(spec, self.auth_key)
         with open(ctx.spec_path, "w") as f:
             json.dump(spec, f, sort_keys=True, default=str)
         out = open(ctx.stdout_path, "wb")
@@ -329,6 +337,9 @@ class ProcessRunner(Runner):
         except (OSError, ValueError) as e:
             return models.RunOutcome("failed", error="malformed result file: %r" % (e,),
                                      kind="malformed_output", evidence=ev, exit_code=rc)
+        if self.auth_key and not workerlib.verify(payload, self.auth_key):
+            return models.RunOutcome("failed", error="result mac mismatch",
+                                     kind="permanent", evidence=ev, exit_code=rc)
         if not isinstance(payload, dict) or "ok" not in payload:
             return models.RunOutcome("failed", error="result file has no 'ok' field",
                                      kind="malformed_output", evidence=ev, exit_code=rc)

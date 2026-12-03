@@ -90,4 +90,5 @@ def work(payload, spec):
 if __name__ == "__main__":
     template, spec_path = split_argv(sys.argv)
     _TEMPLATE.extend(template)
-    raise SystemExit(main(work, argv=[sys.argv[0], spec_path]))
+    raise SystemExit(main(work, argv=[sys.argv[0], spec_path],
+                          auth_key=os.environ.get("ORCH_WORKER_KEY") or None))
