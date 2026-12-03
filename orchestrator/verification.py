@@ -9,6 +9,9 @@ goes through a verifier that runs *outside* the worker:
 * ``command``   - a separate OS process; exit status 0 means pass. This is the
                   strongest option and the one to use when a task's correctness can
                   be recomputed from its payload.
+* ``semantic``  - the answer's meaning is checked against its task type: arithmetic
+                  recomputed, reference facts matched by value, unsupported numbers
+                  refused. See orchestrator/semantics.py.
 
 Verifiers receive the worker's result as *untrusted input* and are expected to
 recompute or re-derive the property they check. Worker-supplied "evidence" is
@@ -26,7 +29,7 @@ import tempfile
 import threading
 import time
 
-from . import models
+from . import models, semantics
 
 _TAIL = 4000
 
@@ -216,6 +219,65 @@ class CommandVerifier(Verifier):
             False, ["verification command exited %d" % p.returncode], ev, self.name)
 
 
+class SemanticVerifier(Verifier):
+    """Checks what the answer means, per task type.
+
+    acceptance = {"verifier": "semantic", "kind": "arithmetic" | "reference" | "claims" | "none",
+                  "expression": "17*23",          # optional: the expression to recompute
+                  "facts": {"Berlin Wall fell": "1989"}}   # for reference and claims
+
+    The value is checked, not the spelling: "391", "391.0" and "1,000" against
+    "1000" all agree, and a value that does not follow from the task does not.
+    The kind is part of the task type, so a task that needs no deep check says so
+    ("none") instead of passing as if something had checked it.
+    """
+
+    name = "semantic"
+
+    def __init__(self, kind="arithmetic", facts=None, expression=None, tolerance=1e-9):
+        k = str(kind or "").strip().lower()
+        if k not in semantics.KINDS:
+            raise ValueError("unknown semantic kind %r (accepted: %s)"
+                             % (kind, ", ".join(semantics.KINDS)))
+        if facts is not None and not isinstance(facts, dict):
+            raise ValueError("semantic facts must be a dict of name -> value")
+        self.kind = k
+        self.facts = dict(facts or {})
+        self.expression = expression
+        self.tolerance = float(tolerance)
+
+    def verify(self, ctx):
+        text = _answer_text(ctx.result)
+        if self.kind == "none":
+            return models.VerificationResult(
+                True, ["task type %r needs no semantic check" % (self.kind,)],
+                {"kind": self.kind}, verifier=self.name)
+        if self.kind == "arithmetic":
+            passed, reasons = semantics.check_arithmetic(
+                ctx.payload, text, self.expression, self.tolerance)
+        elif self.kind == "reference":
+            passed, reasons = semantics.check_reference(text, self.facts, tolerance=self.tolerance)
+        else:  # claims
+            passed, reasons = semantics.check_claims(text, ctx.payload, self.facts, self.tolerance)
+        return models.VerificationResult(passed, reasons,
+                                         {"kind": self.kind, "expression": self.expression,
+                                          "facts": sorted(self.facts) if self.facts else []},
+                                         verifier=self.name)
+
+
+def _answer_text(result):
+    """The prose a semantic verifier reads: the answer field when there is one, else
+    the result itself as text. A result with no answer field is not an answer."""
+    if isinstance(result, dict):
+        for key in ("answer", "result", "text", "output"):
+            if key in result:
+                return result[key] if isinstance(result[key], str) else json.dumps(result[key], default=str)
+        return json.dumps(result, default=str, sort_keys=True)
+    if result is None:
+        return ""
+    return result if isinstance(result, str) else str(result)
+
+
 class VerificationEngine:
     def __init__(self, default="accept", timeout=30.0, max_lingering=16,
                  allow_spec_command=False):
@@ -275,6 +337,11 @@ class VerificationEngine:
                                        acc.get("cwd"))
             if name == "callable":
                 return self.get(acc.get("name"))
+            if name == "semantic":
+                # Deterministic and side-effect free, so a spec may choose its kind and
+                # its reference facts the same way it chooses required keys.
+                return SemanticVerifier(acc.get("kind", "arithmetic"), acc.get("facts"),
+                                        acc.get("expression"), acc.get("tolerance", 1e-9))
             return self.get(name)
         if "name" in acc and "required" not in acc and "types" not in acc:
             return self.get(acc["name"])
