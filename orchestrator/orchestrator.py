@@ -107,8 +107,9 @@ class _LeaseKeeper:
     through TaskCore's attempt/fence/lease check, which stays authoritative.
     """
 
-    def __init__(self, core, task_id, attempt_id, fence, worker_id, lease_seconds):
+    def __init__(self, core, task_id, attempt_id, fence, worker_id, lease_seconds, on_tick=None):
         self.core = core
+        self.on_tick = on_tick
         self.task_id = task_id
         self.attempt_id = attempt_id
         self.fence = fence
@@ -128,6 +129,11 @@ class _LeaseKeeper:
                 return
             except Exception:  # noqa: BLE001 - a failed renewal is retried next interval
                 continue
+            if self.on_tick is not None:
+                try:
+                    self.on_tick()
+                except Exception:  # noqa: BLE001 - the other renewals retry next interval
+                    continue
 
     def __enter__(self):
         self._thread = threading.Thread(target=self._loop, daemon=True,
@@ -234,7 +240,7 @@ class Orchestrator:
                  retry_policy=None, verification=None, quarantine_threshold=3,
                  instance_id=None, workdir=None, poll_interval=0.02,
                  on_progress_stall="record", env_allow=None, keep_artifacts=False,
-                 ownership_ttl=None):
+                 ownership_ttl=None, allow_spec_command_verifier=False):
         if isinstance(max_inflight, bool) or not isinstance(max_inflight, int) or max_inflight < 1:
             raise OrchestratorError("max_inflight must be an int >= 1")
         if on_progress_stall not in ("record", "fail"):
@@ -263,6 +269,9 @@ class Orchestrator:
         self._owner_token = None
         self.retry_policy = retry_policy or policy.RetryPolicy()
         self.verifier = verification or VerificationEngine()
+        self.allow_spec_command_verifier = bool(allow_spec_command_verifier)
+        if allow_spec_command_verifier:
+            self.verifier.allow_spec_command = True
         self.workdir = workdir or tempfile.mkdtemp(prefix="orch-work-")
         os.makedirs(self.workdir, exist_ok=True)
 
@@ -950,6 +959,25 @@ class Orchestrator:
             self.store.update_task(a["task_id"], last_progress_at=ctx.last_progress_at)
         self._renew_lease(a, ctx, now)
 
+    def _renew_other_leases(self, exclude_assignment_id, now):
+        """Renew the leases of the live attempts this tick could not renew while blocked.
+
+        Same argument as _refresh_worker_heartbeats: an attempt whose runner this
+        process holds is alive by definition, so a blocked tick must not let its
+        lease lapse. Attempts with no local context (adopted or foreign) are left to
+        the lease, which stays authoritative.
+        """
+        for other in self.store.live_assignments():
+            if other["assignment_id"] == exclude_assignment_id:
+                continue
+            ctx = self._contexts.get(other["assignment_id"])
+            if ctx is None:
+                continue
+            try:
+                self._heartbeat_attempt(other, ctx, now)
+            except Exception:  # noqa: BLE001 - a failed renewal must not fail a completion
+                continue
+
     def _refresh_worker_heartbeats(self, now):
         """A worker whose runner this process holds is alive by definition; keep its
         registry timestamp fresh so TTL expiry only catches workers that really went
@@ -1055,8 +1083,15 @@ class Orchestrator:
                                    task_id=a["task_id"], assignment_id=a["assignment_id"],
                                    clock=self.clock, digest=digest)
         started = self.clock()
+        # Verification runs inside the tick, so for its whole duration `_poll` cannot
+        # renew anybody else's lease. A verifier that outlasts lease_seconds therefore
+        # made the next recovery pass abandon attempts whose worker never stopped, and
+        # a late renewal is refused (the lease has already lapsed). So the keeper that
+        # holds this attempt's lease renews the others too, while the block runs.
         keeper = _LeaseKeeper(self.core, a["task_id"], ctx.attempt_id, ctx.fence,
-                              ctx.worker_id, self.lease_seconds)
+                              ctx.worker_id, self.lease_seconds,
+                              on_tick=lambda: self._renew_other_leases(a["assignment_id"],
+                                                                       self.clock()))
         with keeper:                       # the tick cannot heartbeat while a verifier runs
             vr = self.verifier.verify(vctx)
         finished = self.clock()

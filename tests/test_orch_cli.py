@@ -52,7 +52,8 @@ class CliTest(unittest.TestCase):
         self.assertEqual(status["tasks"]["queue"]["no_worker"], 1)
 
         run = json.loads(self.cli("run", "--workers", self.workers_file(), "--until-idle",
-                                  "--attempt-timeout", "20"))
+                                  "--attempt-timeout", "20",
+                                  "--allow-spec-command-verifier"))
         self.assertEqual(run["status"]["by_status"], {"completed": 1})
         self.assertEqual(run["invariants"], [])
 

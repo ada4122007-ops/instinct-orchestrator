@@ -114,6 +114,8 @@ def cmd_run(args):
         kwargs["default_attempt_timeout"] = args.attempt_timeout
     if args.backoff_base is not None:
         kwargs["retry_policy"] = RetryPolicy(base=args.backoff_base, max_delay=args.backoff_max)
+    if getattr(args, "allow_spec_command_verifier", False):
+        kwargs["allow_spec_command_verifier"] = True
     if args.verifier_command:
         eng = VerificationEngine()
         from .verification import CommandVerifier
@@ -200,6 +202,9 @@ def main(argv=None):
     s.add_argument("--backoff-base", type=float)
     s.add_argument("--backoff-max", type=float, default=60.0)
     s.add_argument("--verifier-command", nargs="+")
+    s.add_argument("--allow-spec-command-verifier", action="store_true",
+                   help="run acceptance.verifier='command' argv taken from a task spec; "
+                        "off by default because any submitter could then choose the program")
     s.add_argument("--verifier-timeout", type=float, default=30.0)
     s.add_argument("--shutdown", default="auto",
                    choices=["auto", "graceful", "kill", "leave"],

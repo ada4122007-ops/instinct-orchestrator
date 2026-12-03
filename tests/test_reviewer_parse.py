@@ -97,12 +97,15 @@ class TestReviewPaths(unittest.TestCase):
         self.assertIn("EXAMPLE", repair_prompt)
         self.assertEqual(self.delta("repair"), 1)
 
-    def test_exactly_one_repair_then_unstructured_accept_is_flagged(self):
+    def test_exactly_one_repair_then_unstructured_is_not_accepted(self):
+        # Audit defect 4: one repair call, and if the verdict still cannot be read the
+        # answer is not verified and is not published.
         c = MockModelClient(plan("a"), w("42"), "nope", "still nope", "never used")
         r = P(c).run("x")
-        self.assertEqual(r["status"], "completed")
+        self.assertEqual(r["status"], "failed")
+        self.assertEqual(r["failure_kind"], "review_unverified")
         self.assertEqual(r["reviews"][0]["parse_path"], "unstructured")
-        self.assertIn("nothing was checked", r["reviews"][0]["note"])
+        self.assertIn("nothing was checked", r["reviews"][0]["reasons"][0])
         self.assertEqual(r["model_calls"], 4)             # plan, step, review, ONE repair
         self.assertEqual(len(c.calls), 4)
         self.assertEqual(self.delta("unstructured"), 1)
@@ -198,7 +201,7 @@ class TestRunnerReporting(unittest.TestCase):
         api.add(1, labels=("pipeline",))
         c = MockModelClient(plan("a"), w("42"), "x", "y")
         self.go(api, c)
-        self.assertIn("NOT PARSED, accepted by default", api.comments_by[1][0]["body"])
+        self.assertIn("NOT PARSED, not accepted", api.comments_by[1][0]["body"])
 
 
 if __name__ == "__main__":

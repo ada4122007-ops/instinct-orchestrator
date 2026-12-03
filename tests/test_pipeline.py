@@ -149,11 +149,16 @@ class TestPipeline(unittest.TestCase):
             r = P(MockModelClient(plan("a"), w("942"), rv)).run("x")
             self.assertEqual(r["status"], "completed", rv)
 
-    def test_unparseable_reviewer_output_is_accepted(self):
+    def test_unparseable_reviewer_output_is_not_accepted(self):
+        # Audit defect 4: this used to publish the answer as verified even though the
+        # reviewer's verdict could not be read. Nothing was checked, so nothing is
+        # published: the pipeline fails and the issue stays open.
         for bad in ("not json at all", json.dumps({"answer": "maybe"}), json.dumps({"answer": {"verdict": "maybe"}})):
             r = P(MockModelClient(plan("a"), w("good"), bad, bad), max_attempts=2).run("x")
-            self.assertEqual(r["status"], "completed", (bad, r))
-            self.assertEqual(r["answer"], "good")
+            self.assertEqual(r["status"], "failed", (bad, r))
+            self.assertEqual(r["failure_kind"], "review_unverified")
+            self.assertIsNone(r.get("answer"))
+            self.assertEqual(r["reviews"][0]["verdict"], "unverified")
 
     def test_reviewer_api_failure_is_not_silently_accepted(self):
         c = MockModelClient(plan("a"), w("good"), ModelAuthError("bad key"))
@@ -294,7 +299,8 @@ class TestRunnerModes(unittest.TestCase):
         api = FakeAPI()
         api.add(4, labels=("pipeline",))
         c = MockModelClient(plan("a", "b"), w("one"), ModelAuthError("nope"))
-        self.assertEqual(self.go(api, c), 0, self.log)
+        # the only issue failed, so the run is red (a total failure is not green)
+        self.assertEqual(self.go(api, c), 1, self.log)
         body = api.comments_by[4][0]["body"]
         self.assertIn("status=failed", body)
         self.assertIn("failure_kind: `permanent` (terminal)", body)
@@ -307,7 +313,7 @@ class TestRunnerModes(unittest.TestCase):
         api = FakeAPI()
         api.add(5, labels=("pipeline",))
         c = MockModelClient(plan("a"), w("d"), reject("d", "bad"), w("e"), reject("e", "worse"))
-        self.assertEqual(self.go(api, c), 0, self.log)
+        self.assertEqual(self.go(api, c), 1, self.log)   # nothing answered: red
         body = api.comments_by[5][0]["body"]
         self.assertIn("review_rejected", body)
         self.assertIn("Terminal failure", body)
@@ -352,7 +358,7 @@ class TestRetries(unittest.TestCase):
         api = FakeAPI()
         api.add(2, labels=("pipeline",))
         down = MockModelClient(ModelAPIError("HTTP 503"), ModelAPIError("HTTP 503"))
-        self.assertEqual(self.go(api, down), 0, self.log)
+        self.assertEqual(self.go(api, down), 1, self.log)   # the only issue failed: red
         self.assertEqual(len(api.comments_by[2]), 1)
         b1 = api.comments_by[2][0]["body"]
         self.assertIn("status=failed class=retryable attempt=1", b1)
@@ -374,7 +380,8 @@ class TestRetries(unittest.TestCase):
     def test_503_then_success_single_call_path(self):
         api = FakeAPI()
         api.add(1)
-        self.assertEqual(self.go(api, MockModelClient(ModelAPIError("503"), ModelAPIError("503"))), 0, self.log)
+        # the only issue failed this run, so the run is red; the issue stays open
+        self.assertEqual(self.go(api, MockModelClient(ModelAPIError("503"), ModelAPIError("503"))), 1, self.log)
         self.assertIn("class=retryable attempt=1", api.comments_by[1][0]["body"])
         self.assertEqual(api.issues[1]["state"], "open")
         self.assertEqual(self.go(api, good("42")), 0, self.log)

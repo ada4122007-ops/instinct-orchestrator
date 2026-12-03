@@ -50,7 +50,7 @@ import urllib.parse
 import urllib.request
 
 from .agent import RESULT_ACCEPTANCE  # noqa: F401  (documented result contract)
-from .modelclient import DEFAULT_KEY_ENV, model_label
+from .modelclient import DEFAULT_KEY_ENV, model_label, provider_count_problem
 from .pipeline import Pipeline
 from .roles import REVIEW_PATHS
 from .service import Service, build_client, build_pinned_provider_client, load_config, ConfigError, real_provider_available
@@ -403,7 +403,7 @@ def _step_lines(result):
         lines.append("- review %d: **%s** [verdict parsed: %s]%s" % (
             rv.get("round"), rv.get("verdict"),
             {"first": "first call", "repair": "after repair call",
-             "unstructured": "NOT PARSED, accepted by default"}.get(rv.get("parse_path"), "n/a"),
+             "unstructured": "NOT PARSED, not accepted"}.get(rv.get("parse_path"), "n/a"),
             (" (" + neutralize("; ".join(rv.get("reasons") or []))[:400] + ")") if rv.get("reasons") else
             (" (" + neutralize(rv.get("note") or "")[:300] + ")") if rv.get("note") else ""))
     return lines
@@ -459,6 +459,8 @@ def _run(env, api, client, out, reviewer_client, claims):
     api = api or GitHubAPI(cfg["token"], cfg["repo"], cfg["api_url"])
     claims["api"] = api
     errors = 0
+    processed = 0       # issues this run tried to answer
+    failed = 0          # issues this run left unanswered
     try:
         issues = _list_issues(api, cfg)
     except GitHubError as e:
@@ -546,10 +548,16 @@ def _run(env, api, client, out, reviewer_client, claims):
             sv_cfg["gemini_model"] = env["GEMINI_MODEL"].strip()
         try:
             svc_client = client or build_client(load_config(sv_cfg), env)
-            svc = Service(sv_cfg, client=svc_client)
         except ConfigError as e:
             out("config error: %s" % e)
             return 2
+        warn, refused = provider_count_problem(svc_client)
+        if warn:
+            out("warning: %s" % warn)
+        if refused and client is None:
+            out("error: %s" % refused)
+            return 2
+        svc = Service(sv_cfg, client=svc_client)
         svc.extra_verifiers["nonempty_answer"] = _nonempty_answer
         rev_client = reviewer_client
         if rev_client is None and cfg["reviewer_model"] and client is None:
@@ -606,12 +614,21 @@ def _run(env, api, client, out, reviewer_client, claims):
                     result = json.load(f)
             errors += _publish(api, number, result, model_name, out, prior[number], cfg["max_runs"],
                                    cfg["retry_cooldown_minutes"])
+            processed += 1
+            if result.get("status") != "completed":
+                failed += 1
     finally:
         shutil.rmtree(base, ignore_errors=True)
     delta = {k: REVIEW_PATHS[k] - paths0.get(k, 0) for k in ("first", "repair", "unstructured")}
     if sum(delta.values()):
         out("reviewer verdict parse paths this run: first=%d repair=%d unstructured=%d"
             % (delta["first"], delta["repair"], delta["unstructured"]))
+    if processed and failed == processed:
+        # Every issue this run tried to answer failed. The workflow used to exit 0 here,
+        # so a total outage (no model reachable, every provider rejecting the key) showed
+        # up as a green run and nobody was told. Red is the alert.
+        out("all %d issue(s) processed this run failed: no answer was produced" % processed)
+        return 1
     return 1 if errors else 0
 
 
@@ -624,6 +641,14 @@ def _publish(api, number, result, model_name, out, prior=0, max_runs=1, cooldown
             out("issue #%d: answered or updated concurrently, nothing posted" % number)
             return 0
         piped = result.get("mode") == "pipeline"
+        # completed is not verified. An answer is only published and the issue only
+        # closed when something checked it: the reviewer's parsed verdict for a
+        # pipeline, or the acceptance verifier's own result for a single call.
+        verified = bool(result.get("verified")) or bool(
+            (result.get("verification") or {}).get("passed"))
+        if result.get("status") == "completed" and not verified:
+            result = dict(result, status="failed", failure_kind="unverified",
+                          error="the answer was produced but nothing verified it")
         if result.get("status") == "completed":
             api.post_comment(number, (pipeline_completed_comment if piped else completed_comment)(
                 number, result, model_name))

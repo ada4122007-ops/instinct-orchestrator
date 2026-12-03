@@ -115,7 +115,10 @@ class SchemaVerifier(Verifier):
                 continue
             allowed = self._TYPES.get(tname)
             if allowed is None:
-                reasons.append("unknown expected type %r for %r" % (tname, key))
+                # Say what is accepted: a spec author who writes "string" otherwise
+                # cannot tell from the error that the name it wants is "str".
+                reasons.append("unknown expected type %r for %r; accepted types: %s"
+                               % (tname, key, ", ".join(sorted(self._TYPES))))
                 continue
             v = r[key]
             if isinstance(v, bool) and tname in ("number", "int"):
@@ -149,6 +152,13 @@ class CallableVerifier(Verifier):
                                          verifier=self.name)
 
 
+# A verification command is a program, not a shell: it gets the interpreter
+# basics and nothing else. It must not inherit the operator's secrets, cloud
+# credentials or HOME just because the orchestrator happens to hold them.
+VERIFIER_ENV_ALLOW = ("PATH", "LANG", "LC_ALL", "TZ", "TMPDIR", "PYTHONPATH",
+                      "PYTHONHASHSEED")
+
+
 class CommandVerifier(Verifier):
     """Runs an independent program. Exit code 0 = pass.
 
@@ -175,7 +185,10 @@ class CommandVerifier(Verifier):
             json.dump({"task_id": ctx.task_id, "attempt": ctx.attempt,
                        "worker_id": ctx.worker_id, "payload": ctx.payload,
                        "result": ctx.result, "digest": ctx.digest}, f, sort_keys=True, default=str)
-        env = dict(os.environ if self.env is None else self.env)
+        if self.env is None:
+            env = {k: os.environ[k] for k in VERIFIER_ENV_ALLOW if k in os.environ}
+        else:
+            env = dict(self.env)
         env["ORCH_VERIFY_INPUT"] = inp
         started = time.time()
         try:
@@ -204,7 +217,15 @@ class CommandVerifier(Verifier):
 
 
 class VerificationEngine:
-    def __init__(self, default="accept", timeout=30.0, max_lingering=16):
+    def __init__(self, default="accept", timeout=30.0, max_lingering=16,
+                 allow_spec_command=False):
+        # A task spec is untrusted input: it arrives through the queue, the API and
+        # anything else that can submit work. Letting it name a program to run turned
+        # every submission into code execution with the orchestrator's privileges, so
+        # a command verifier must be registered here by the operator and referred to
+        # by name. allow_spec_command restores the old inline form for an operator who
+        # has decided that every submitter of this database is trusted.
+        self.allow_spec_command = bool(allow_spec_command)
         self.timeout = float(timeout)
         self.max_lingering = int(max_lingering)
         self._verifiers = {}
@@ -239,7 +260,18 @@ class VerificationEngine:
             if name == "schema":
                 return SchemaVerifier(acc.get("required", ()), acc.get("types"))
             if name == "command":
-                return CommandVerifier(acc.get("argv", ()), acc.get("timeout", self.timeout),
+                # Naming the registered verifier is the trusted path; supplying argv in
+                # the spec is the untrusted one.
+                argv = acc.get("argv")
+                if not argv:
+                    return self.get("command")
+                if not self.allow_spec_command:
+                    raise ValueError(
+                        "acceptance.verifier='command' with inline argv is refused: a task spec "
+                        "may not name the program that verifies it. Register the command "
+                        "verifier on the engine (or pass --verifier-command) and refer to it by "
+                        "name, or start the orchestrator with allow_spec_command_verifier=True.")
+                return CommandVerifier(argv, acc.get("timeout", self.timeout),
                                        acc.get("cwd"))
             if name == "callable":
                 return self.get(acc.get("name"))

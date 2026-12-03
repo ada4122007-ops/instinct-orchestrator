@@ -260,10 +260,17 @@ def parse_model_list(text):
 
 def _walkable(err):
     """Errors another model could plausibly avoid: overload, rate limit, network, timeout,
-    or this model name not existing (404). Auth, bad request and bad output never walk."""
+    a reply this client could not read (HTTP 200 that is not a usable completion), or
+    this model name not existing (404). Auth and bad request never walk.
+
+    A malformed reply used to stop the whole chain: one provider answering 200 with
+    an error body, an empty completion or a non-JSON page took every other provider
+    down with it. It is the provider's fault, not the request's, so it walks."""
     if isinstance(err, ModelAuthError):
         return False
     if getattr(err, "status", None) == 404:
+        return True
+    if isinstance(err, MalformedModelOutput):
         return True
     return getattr(err, "kind", None) in ("retryable", "timeout")
 
@@ -516,3 +523,37 @@ def alt_provider_specs(environ):
         else:
             specs.append({"provider": name, "base_url": base, "key_env": key_env, "models": models, "key": key})
     return specs, skipped
+
+
+# A chain of one entry has nowhere to fall back to, so every walkable failure
+# (rate limit, overload, a malformed reply, an outage) ends the run. That is a
+# production hazard worth saying out loud at start, and worth refusing.
+MIN_CHAIN_ENTRIES = 2
+
+
+def chain_entries(client):
+    """How many (provider, model) entries a client can fall back through. A single
+    client is one entry."""
+    entries = getattr(client, "entries", None)
+    return len(entries) if entries else 1
+
+
+def provider_count_problem(client):
+    """(warning, error) for a chain too short to fall back through.
+
+    The warning is for any such chain, at start. The error is for a real provider
+    client, where a production run must have somewhere to walk to; a mock client is
+    never refused, it is not a production provider.
+    """
+    n = chain_entries(client)
+    if n >= MIN_CHAIN_ENTRIES:
+        return None, None
+    label = "%s/%s" % (getattr(client, "provider", None) or getattr(client, "name", "?"),
+                       getattr(client, "model", None) or "?")
+    warn = ("model chain has one entry (%s): nothing to fall back to, so a retryable "
+            "failure, a malformed reply or an outage ends the run" % label)
+    if isinstance(client, MockModelClient):
+        return warn, None
+    err = ("a production run needs at least two providers in the chain, got 1 (%s); "
+           "add a second model to GEMINI_MODELS or configure one with EXTRA_PROVIDERS" % label)
+    return warn, err

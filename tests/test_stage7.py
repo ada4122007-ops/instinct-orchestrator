@@ -120,11 +120,14 @@ class TestFallback(unittest.TestCase):
         self.assertEqual([m for m, _ in op.calls], ["a", "b"])
         self.assertEqual(len(c.last_call()["skipped"]), 2)
 
-    def test_malformed_reply_does_not_walk(self):
+    def test_malformed_reply_walks_to_the_next_provider(self):
+        # An HTTP 200 this client cannot read is the provider's fault, so it walks
+        # instead of taking the rest of the chain down with it.
         c, op = chain(["a", "b"], {"a": [""], "b": [OK]})
-        with self.assertRaises(ModelError):
-            c.generate("p")
-        self.assertEqual([m for m, _ in op.calls], ["a"])
+        self.assertEqual(c.generate("p"), OK)
+        self.assertEqual([m for m, _ in op.calls], ["a", "b"])
+        self.assertEqual(c.last_call()["model"], "b")
+        self.assertEqual(len(c.last_call()["skipped"]), 1)
 
     def test_time_budget_is_shared_so_last_model_still_gets_time(self):
         c, op = chain(["a", "b", "c"], {"a": [503], "b": [503], "c": [OK]})
@@ -225,7 +228,10 @@ class FallbackInRunner(unittest.TestCase):
             return json.dumps({"answer": {"steps": [{"id": "s1", "task": "t"}]}})
         api = FakeAPI()
         api.add(2, labels=("pipeline",))
-        a = MockModelClient(ModelAPIError("503"), default=lambda p: json.dumps({"answer": "x"}))
+        a = MockModelClient(
+            ModelAPIError("503"),
+            default=lambda p: (json.dumps({"answer": {"verdict": "accept", "defects": []}})
+                               if "verdict" in p else json.dumps({"answer": "x"})))
         b = MockModelClient(plan, json.dumps({"answer": "final"}),
                             json.dumps({"answer": {"verdict": "accept"}}), default=OK)
         client = GeminiFallbackClient(["a", "b"], client_factory=lambda m: {"a": a, "b": b}[m])
