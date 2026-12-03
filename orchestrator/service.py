@@ -479,6 +479,64 @@ class Service:
                      {"reason": _redact_mod.text(str(reason), self.secrets)})
         os.replace(path, dst)
 
+    def _prepare(self, doc, fallback_id):
+        """Apply every intake rule to one document and return what to submit.
+
+        Shared by the inbox directory and the HTTP API so a submission cannot skip a
+        rule by taking the other door. Raises ValueError with the reason it is refused.
+        """
+        if not isinstance(doc, dict):
+            raise ValueError("task file must be a JSON object")
+        prompt = doc.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("task needs a non-empty 'prompt'")
+        tid = str(doc.get("id") or fallback_id)
+        if not _ID_OK.match(tid):
+            raise ValueError("bad task id %r" % tid)
+        payload = {"prompt": prompt}
+        requires = doc.get("requires")
+        if requires is None:
+            requires = ["llm"]
+        elif (not isinstance(requires, list) or not requires
+              or not all(isinstance(r, str) and r for r in requires)):
+            raise ValueError("'requires' must be a non-empty list of strings")
+        # The model result schema (which requires a "model" key) only fits a model
+        # worker; a process worker returns whatever its program returns.
+        acceptance = RESULT_ACCEPTANCE if "llm" in requires else {"verifier": "accept"}
+        if "expected_answer" in doc:
+            payload["expected_answer"] = doc["expected_answer"]
+            acceptance = {"verifier": "callable", "name": "expected_answer"}
+        elif doc.get("acceptance_name"):
+            acceptance = {"verifier": "callable", "name": str(doc["acceptance_name"])}
+        elif doc.get("verifier"):
+            acceptance = {"verifier": str(doc["verifier"])}
+        attempts = int(doc.get("max_attempts") or self.cfg["max_attempts"])
+        effect = doc.get("effect")
+        if effect is not None:
+            if not isinstance(effect, dict):
+                raise ValueError("'effect' must be an object")
+            kind, target = effect.get("kind"), effect.get("target")
+            if kind not in EFFECT_KINDS:
+                raise ValueError("effect.kind must be one of %s" % list(EFFECT_KINDS))
+            if not isinstance(target, str) or not target.strip():
+                raise ValueError("effect.target must be a non-empty string")
+            allowed = any(a["kind"] == kind and a["target"] == target.strip()
+                          for a in self.cfg["effects"]["authorized"])
+            if not allowed:
+                raise ValueError("effect not authorized: %s on %s" % (kind, target))
+            payload["effect"] = {"kind": kind, "target": target.strip()}
+        return tid, payload, requires, acceptance, attempts
+
+    def _reject_document(self, tid, doc, reason):
+        """Keep the record of a refused submission, the same way the inbox does."""
+        rejected = os.path.join(self.cfg["inbox"], "rejected")
+        os.makedirs(rejected, exist_ok=True)
+        path = os.path.join(rejected, tid + ".json")
+        with open(path, "w") as f:
+            json.dump(doc, f, sort_keys=True)
+        _atomic_json(path + ".reason",
+                     {"reason": _redact_mod.text(str(reason), self.secrets)})
+
     def ingest(self):
         """Move valid inbox files into the durable queue, honouring backpressure
         and the per-run cap. Returns number accepted."""
@@ -496,46 +554,7 @@ class Service:
             try:
                 with open(path) as f:
                     doc = json.load(f)
-                if not isinstance(doc, dict):
-                    raise ValueError("task file must be a JSON object")
-                prompt = doc.get("prompt")
-                if not isinstance(prompt, str) or not prompt.strip():
-                    raise ValueError("task needs a non-empty 'prompt'")
-                tid = str(doc.get("id") or name[:-5])
-                if not _ID_OK.match(tid):
-                    raise ValueError("bad task id %r" % tid)
-                payload = {"prompt": prompt}
-                requires = doc.get("requires")
-                if requires is None:
-                    requires = ["llm"]
-                elif (not isinstance(requires, list) or not requires
-                      or not all(isinstance(r, str) and r for r in requires)):
-                    raise ValueError("'requires' must be a non-empty list of strings")
-                # The model result schema (which requires a "model" key) only fits a model
-                # worker; a process worker returns whatever its program returns.
-                acceptance = RESULT_ACCEPTANCE if "llm" in requires else {"verifier": "accept"}
-                if "expected_answer" in doc:
-                    payload["expected_answer"] = doc["expected_answer"]
-                    acceptance = {"verifier": "callable", "name": "expected_answer"}
-                elif doc.get("acceptance_name"):
-                    acceptance = {"verifier": "callable", "name": str(doc["acceptance_name"])}
-                elif doc.get("verifier"):
-                    acceptance = {"verifier": str(doc["verifier"])}
-                attempts = int(doc.get("max_attempts") or self.cfg["max_attempts"])
-                effect = doc.get("effect")
-                if effect is not None:
-                    if not isinstance(effect, dict):
-                        raise ValueError("'effect' must be an object")
-                    kind, target = effect.get("kind"), effect.get("target")
-                    if kind not in EFFECT_KINDS:
-                        raise ValueError("effect.kind must be one of %s" % list(EFFECT_KINDS))
-                    if not isinstance(target, str) or not target.strip():
-                        raise ValueError("effect.target must be a non-empty string")
-                    allowed = any(a["kind"] == kind and a["target"] == target.strip()
-                                  for a in self.cfg["effects"]["authorized"])
-                    if not allowed:
-                        raise ValueError("effect not authorized: %s on %s" % (kind, target))
-                    payload["effect"] = {"kind": kind, "target": target.strip()}
+                tid, payload, requires, acceptance, attempts = self._prepare(doc, name[:-5])
             except (OSError, ValueError, TypeError) as e:
                 try:
                     self._reject(path, str(e))
@@ -565,7 +584,14 @@ class Service:
     # -- API surface (used by orchestrator.http_api) -----------------------
     def enqueue_document(self, tid, doc):
         """Submit through the same inbox file the directory protocol uses, so every rule
-        the service already enforces applies to an API submission too."""
+        the service already enforces applies to an API submission too. Raises ValueError
+        with the reason when the document would be refused, and keeps the rejected record,
+        so a caller is never told "submitted" for something that was thrown away."""
+        try:
+            self._prepare(doc, tid)
+        except (ValueError, TypeError) as e:
+            self._reject_document(tid, doc, str(e))
+            raise
         path = os.path.join(self.cfg["inbox"], tid + ".json")
         tmp = path + ".tmp-%d" % os.getpid()
         with open(tmp, "w") as f:

@@ -113,15 +113,23 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.call("POST", "/tasks", {"prompt": ""})[0], 400)
         self.assertEqual(self.call("POST", "/tasks", {"id": "bad id", "prompt": "x"})[0], 400)
 
-    def test_an_unauthorized_effect_is_refused_by_the_same_gate(self):
-        status, _ = self.call("POST", "/tasks", {"id": "h2", "prompt": "send it", "requires": ["cli"],
-                                                 "effect": {"kind": "email", "target": "a@b.c"}})
-        self.assertEqual(status, 202)  # accepted into the inbox, then rejected by the gate
-        time.sleep(0.5)
+    def test_an_unauthorized_effect_is_refused_in_the_response_and_recorded(self):
+        status, doc = self.call("POST", "/tasks", {"id": "h2", "prompt": "send it",
+                                                   "requires": ["cli"],
+                                                   "effect": {"kind": "email", "target": "a@b.c"}})
+        # the caller is told it was refused, not handed a 202 for something thrown away
+        self.assertEqual(status, 400)
+        self.assertIn("effect not authorized", doc["error"])
         self.assertEqual(self.call("GET", "/tasks/h2")[0], 404)
         path = os.path.join(self.d, "run", "inbox", "rejected", "h2.json.reason")
         with open(path) as f:
             self.assertIn("effect not authorized", f.read())
+
+    def test_a_bad_verifier_name_fails_the_task_rather_than_passing_it(self):
+        status, doc = self.call("POST", "/tasks", {"id": "h3", "prompt": "x",
+                                                   "requires": ["cli"], "verifier": "no_such"})
+        self.assertEqual(status, 202)
+        self.assertIsNotNone(self.wait_status("h3", want="failed"))
 
     def test_the_api_cannot_start_without_a_token_configured(self):
         with self.assertRaises(ConfigError):
