@@ -97,7 +97,12 @@ class BridgeSession:
             raise ChannelError("the ChatGPT bridge answered with %r" % type(doc).__name__,
                                kind="malformed_output")
         if doc.get("error"):
-            raise ChannelError("the ChatGPT bridge refused: %s" % str(doc["error"])[:300])
+            # A refusal can say how it should be treated: a bridge that has no session
+            # answer for this prompt is a permanent refusal, and retrying it in the same
+            # run only burns attempts. Anything else keeps the retryable default.
+            kind = doc.get("kind")
+            raise ChannelError("the ChatGPT bridge refused: %s" % str(doc["error"])[:300],
+                               kind=kind if kind in ("permanent", "quota", "timeout") else "retryable")
         reply = doc.get("reply")
         if not isinstance(reply, str) or not reply.strip():
             raise ChannelError("the ChatGPT bridge answered without a reply",
