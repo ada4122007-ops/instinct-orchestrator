@@ -98,7 +98,9 @@ class TestOpenAICompat(unittest.TestCase):
 
     def test_error_taxonomy(self):
         cases = [(401, ModelAuthError, "permanent"), (403, ModelAuthError, "permanent"),
-                 (429, ModelAPIError, "retryable"), (500, ModelAPIError, "retryable"),
+                 # 429 is its own kind: retryable, but only after the quota floor
+                 # (policy.RetryPolicy.quota_delay), never on the normal backoff curve.
+                 (429, ModelAPIError, "quota"), (500, ModelAPIError, "retryable"),
                  (503, ModelAPIError, "retryable"), (408, ModelAPIError, "retryable"),
                  (400, ModelAPIError, "permanent"), (404, ModelAPIError, "permanent")]
         for code, cls, kind in cases:
@@ -131,7 +133,8 @@ class TestOpenAICompat(unittest.TestCase):
         c, _ = client([{"error": {"code": 429, "message": "rate limited"}}])
         with self.assertRaises(ModelAPIError) as cm:
             c.generate("p")
-        self.assertEqual(cm.exception.kind, "retryable")
+        # A 429 in an HTTP 200 body is the same refusal as a 429 status: quota.
+        self.assertEqual(cm.exception.kind, "quota")
         c, _ = client([{"error": {"code": 401, "message": "no key"}}])
         with self.assertRaises(ModelAuthError):
             c.generate("p")

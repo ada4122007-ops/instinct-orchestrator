@@ -212,7 +212,11 @@ class GeminiModelClient(ModelClient):
             return ModelAuthError(
                 "Gemini rejected the API key from %s (HTTP %d): %s"
                 % (self.key_env, code, detail))
-        if code == 429 or code >= 500:
+        if code == 429:
+            e = ModelAPIError("Gemini API error (HTTP %d, quota): %s" % (code, detail), kind="quota")
+            e.status = code
+            return e
+        if code >= 500:
             e = ModelAPIError("Gemini API error (HTTP %d, retryable): %s" % (code, detail))
             e.status = code
             return e
@@ -272,7 +276,7 @@ def _walkable(err):
         return True
     if isinstance(err, MalformedModelOutput):
         return True
-    return getattr(err, "kind", None) in ("retryable", "timeout")
+    return getattr(err, "kind", None) in ("retryable", "timeout", "quota")
 
 
 def model_label(provider, model):
@@ -371,7 +375,10 @@ class OpenAICompatClient(ModelClient):
         detail = self._scrub(detail, key)[:500]
         if code in (401, 403):
             e = ModelAuthError("%s rejected the API key (HTTP %d): %s" % (self.provider, code, detail))
-        elif code in (408, 429) or code >= 500:
+        elif code == 429:
+            e = ModelAPIError("%s API error (HTTP %d, quota): %s" % (self.provider, code, detail),
+                              kind="quota")
+        elif code == 408 or code >= 500:
             e = ModelAPIError("%s API error (HTTP %d, retryable): %s" % (self.provider, code, detail))
         else:
             e = ModelAPIError("%s API error (HTTP %d, permanent): %s" % (self.provider, code, detail),

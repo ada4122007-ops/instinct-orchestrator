@@ -220,11 +220,14 @@ class TestGeminiClientOffline(unittest.TestCase):
             c.generate("hi")
         self.assertEqual(cm.exception.kind, "retryable")
 
-    def test_http_429_is_retryable(self):
+    def test_http_429_is_a_quota_refusal(self):
+        # Retryable, but as its own kind: the retry waits for the quota floor instead of
+        # the normal backoff, which is what makes a free-tier 429 worth retrying at all.
         c = GeminiModelClient(api_key="k", opener=FakeTransport(http_error(429)))
         with self.assertRaises(ModelAPIError) as cm:
             c.generate("hi")
-        self.assertEqual(cm.exception.kind, "retryable")
+        self.assertEqual(cm.exception.kind, "quota")
+        self.assertTrue(models.failure_retryable("quota"))
 
     def test_http_401_is_permanent_auth_error(self):
         c = GeminiModelClient(api_key="k", opener=FakeTransport(http_error(401)))
