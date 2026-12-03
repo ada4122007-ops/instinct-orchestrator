@@ -42,6 +42,11 @@ Validation errors print `error: ...` and exit 2; nothing is written.
 | poll_interval | 0.05 | loop sleep |
 | gemini_model | gemini-3.1-flash-lite | Gemini model name; env GEMINI_MODEL also works |
 | mock_reply, mock_delay | none, 0 | mock model reply text and delay (testing) |
+An `extra_workers` entry may also name `"secrets": {"ENV_NAME": "/abs/path"}`. The file is
+read when a task is dispatched, handed to that worker process in its environment only (never
+in the spec, a log or a result), and the value is added to the redaction set. A missing or
+relative path fails at startup, not on the first task.
+
 Unknown keys are rejected at startup. API key: put `GEMINI_API_KEY=...` in
 PREFIX/orchestrator.env (mode 600), then restart. Never put it in config.json.
 

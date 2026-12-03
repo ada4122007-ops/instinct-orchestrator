@@ -113,6 +113,33 @@ def _str_list(value, what):
     return [str(v) for v in value]
 
 
+_ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
+
+
+def _worker_secrets(value, where):
+    """name -> absolute path of a file holding the value, read at dispatch.
+
+    The path is validated here (a bad path must fail start-up, not the first task that
+    needs the worker), but the value is only read when a task is dispatched: it goes
+    into that child's environment and nowhere else. Never into the spec, a log or a
+    result, so a worker cannot read another worker's secret off disk.
+    """
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ConfigError("%s must be an object of NAME -> path" % where)
+    out = {}
+    for name, path in value.items():
+        if not isinstance(name, str) or not _ENV_NAME.match(name):
+            raise ConfigError("%s: %r is not an environment variable name" % (where, name))
+        if not isinstance(path, str) or not os.path.isabs(path):
+            raise ConfigError("%s.%s must be an absolute path" % (where, name))
+        if not os.path.isfile(path):
+            raise ConfigError("%s.%s: no such file: %s" % (where, name, path))
+        out[name] = path
+    return out
+
+
 def _extra_workers(value):
     """Validate and normalise the non-model worker list. Every field is checked here so a
     bad config fails at start-up, not on the first task that needs the worker."""
@@ -124,7 +151,7 @@ def _extra_workers(value):
         if not isinstance(item, dict):
             raise ConfigError("%s must be an object" % where)
         unknown = sorted(set(item) - {"id", "capabilities", "command", "max_concurrency",
-                                      "env_allow", "auth_key_env"})
+                                      "env_allow", "auth_key_env", "secrets"})
         if unknown:
             raise ConfigError("%s: unknown keys: %s" % (where, ", ".join(unknown)))
         wid = item.get("id")
@@ -147,7 +174,8 @@ def _extra_workers(value):
         if key_env is not None and (not isinstance(key_env, str) or not key_env):
             raise ConfigError("%s.auth_key_env must be an environment variable name" % where)
         out.append({"id": wid, "capabilities": caps, "command": cmd,
-                    "max_concurrency": mc, "env_allow": env, "auth_key_env": key_env})
+                    "max_concurrency": mc, "env_allow": env, "auth_key_env": key_env,
+                    "secrets": _worker_secrets(item.get("secrets"), where + ".secrets")})
     return out
 
 
@@ -457,9 +485,25 @@ class Service:
                     raise ConfigError("worker %r: %s is missing or shorter than 8 characters"
                                       % (w["id"], w["auth_key_env"]))
                 kwargs["auth_key"] = key
+            if w.get("secrets"):
+                kwargs["secrets"] = w["secrets"]
+                kwargs["on_secret"] = self.learn_secret
             self.orch.register_worker(w["id"], capabilities=w["capabilities"],
                                       max_concurrency=w["max_concurrency"],
                                       runner=ProcessRunner(w["command"], **kwargs))
+
+    def learn_secret(self, value):
+        """Add a value read at dispatch to the redaction set.
+
+        A secret handed to a worker can come back in a worker's output, an error string
+        or a provider message. The redactor already scrubs the values named in
+        redact.env; this is how a run-time secret joins that set the moment it is used.
+        """
+        value = (value or "").strip()
+        if len(value) < _redact_mod.MIN_SECRET_LEN:
+            return
+        if value not in self.secrets:
+            self.secrets = sorted(self.secrets + [value], key=len, reverse=True)
 
     def request_stop(self, *_):
         self.stop_event.set()

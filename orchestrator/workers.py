@@ -40,6 +40,13 @@ DEFAULT_MAX_LOG_BYTES = 1000000
 DEFAULT_MAX_RESULT_BYTES = 8000000
 
 
+class WorkerSecretError(RuntimeError):
+    """A configured secret could not be read at dispatch. `kind` is permanent: a missing
+    secret file is a configuration fault, not something a retry can fix."""
+
+    kind = "permanent"
+
+
 class WorkerTask:
     """What an in-process worker function receives."""
 
@@ -216,7 +223,7 @@ class ProcessRunner(Runner):
 
     def __init__(self, command, *, env_allow=None, keep_artifacts=False, heartbeat_grace=0.0,
                  max_log_bytes=DEFAULT_MAX_LOG_BYTES, max_result_bytes=DEFAULT_MAX_RESULT_BYTES,
-                 auth_key=None):
+                 auth_key=None, secrets=None, on_secret=None):
         if isinstance(command, str) or not command:
             raise TypeError("command must be a non-empty list")
         self.command = [str(c) for c in command]
@@ -226,6 +233,10 @@ class ProcessRunner(Runner):
         self.max_log_bytes = int(max_log_bytes)
         self.max_result_bytes = int(max_result_bytes)
         self.auth_key = auth_key.encode() if isinstance(auth_key, str) else auth_key
+        # name -> path of a file holding the value. Read at dispatch, handed to the child
+        # in its environment only: never in the spec, never in a log, never in a payload.
+        self.secrets = dict(secrets or {})
+        self.on_secret = on_secret
         self._files = {}
 
     def _env(self):
@@ -233,11 +244,30 @@ class ProcessRunner(Runner):
         env["PYTHONUNBUFFERED"] = "1"
         return env
 
+    def _read_secret(self, name, path):
+        """The value of one secret, from its file, at dispatch time.
+
+        A secret is read when it is needed rather than when the service started, so a
+        rotated value is picked up by the next task without a restart, and the value
+        exists only in this process and in the child's environment."""
+        try:
+            with open(path, "r") as f:
+                value = f.read().strip()
+        except OSError as e:
+            raise WorkerSecretError("secret %r could not be read from %s: %s" % (name, path, e))
+        if not value:
+            raise WorkerSecretError("secret %r is empty in %s" % (name, path))
+        if self.on_secret:
+            self.on_secret(value)
+        return value
+
     def _worker_env(self, ctx):
         """The environment one worker gets: allowlisted, with HOME pointed at the
         worker's own workdir so tools that need a home have a writable one that
         holds nothing of the operator's."""
         env = self._env()
+        for name, path in sorted(self.secrets.items()):
+            env[name] = self._read_secret(name, path)
         if self.auth_key:
             # The worker verifies the spec and signs its result with this; it is handed
             # over in the environment, never in the spec the payload could influence.

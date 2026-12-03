@@ -16,7 +16,7 @@ Mission Control fleet, the ChatGPT and Gemini integrations, and a real end-to-en
 | 07 | transport: UDS on one host, TCP+TLS across hosts | partial | transport is a signed JSON spec over a subprocess pipe with per-worker HMAC; no UDS/TCP socket, no TLS. TLS was explicitly deferred by the owner |
 | 08 | per-worker MAC over the payload | done | `workerlib.sign/verify`, `tests/test_p3_worker_auth.py` |
 | 09 | worker sees payload and its own directory only | done | `ProcessRunner` allowlisted env, scratch cwd, no db path in the spec |
-| 10 | secrets fetched at run time, never in payload or log | partial | secrets come from the operator's env at start-up and are scrubbed from everything written (`redact.py`); there is no run-time fetch from a secret store |
+| 10 | secrets fetched at run time, never in payload or log | done | `extra_workers[].secrets` maps an env name to a file read at dispatch; the value goes into that child's environment only, never the spec, a log or a result, and joins the redaction set (`workers.py`, `service.learn_secret`, `tests/test_p3_runtime_secrets.py`) |
 | 11 | sensitive payloads marked and redacted in logs | partial | values are scrubbed (`redact.py`, `tests/test_p3_redaction.py`); payloads are not labelled sensitive |
 | 12 | failure classes incl. quota, quota never retried immediately | done | `models.RETRYABLE_KINDS`, `policy.RetryPolicy.quota_delay`, `tests/test_p3_quota_class.py` |
 | 13 | quarantine after N failures, escalate to a human | done | `orchestrator.py`, `registry.py` |
