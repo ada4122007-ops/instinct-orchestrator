@@ -115,7 +115,10 @@ class SchemaVerifier(Verifier):
                 continue
             allowed = self._TYPES.get(tname)
             if allowed is None:
-                reasons.append("unknown expected type %r for %r" % (tname, key))
+                # Say what is accepted: a spec author who writes "string" otherwise
+                # cannot tell from the error that the name it wants is "str".
+                reasons.append("unknown expected type %r for %r; accepted types: %s"
+                               % (tname, key, ", ".join(sorted(self._TYPES))))
                 continue
             v = r[key]
             if isinstance(v, bool) and tname in ("number", "int"):
