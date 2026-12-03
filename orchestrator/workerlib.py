@@ -22,6 +22,8 @@ The spec contains no database path, no credentials and no orchestrator state -
 only the payload, the attempt identity and three paths inside the attempt's own
 scratch directory.
 """
+import hashlib
+import hmac
 import json
 import os
 import sys
@@ -32,6 +34,30 @@ import time
 # it. The runner enforces its own cap on the read side as well, so an oversize
 # result is always rejected as malformed_output, never stored.
 MAX_RESULT_BYTES = 8000000
+
+
+def mac(doc, key):
+    """HMAC-SHA256 over a JSON document, excluding its own "mac" field."""
+    if isinstance(key, str):
+        key = key.encode()
+    body = {k: v for k, v in doc.items() if k != "mac"}
+    blob = json.dumps(body, sort_keys=True, default=str, separators=(",", ":")).encode()
+    return hmac.new(key, blob, hashlib.sha256).hexdigest()
+
+
+def sign(doc, key):
+    """Return the document with its mac set."""
+    out = dict(doc)
+    out.pop("mac", None)
+    out["mac"] = mac(out, key)
+    return out
+
+
+def verify(doc, key):
+    """True only when the document carries a mac that matches its content."""
+    if not isinstance(doc, dict) or not isinstance(doc.get("mac"), str):
+        return False
+    return hmac.compare_digest(doc["mac"], mac(doc, key))
 
 
 def load_spec(argv=None):
@@ -51,8 +77,11 @@ def _atomic_write(path, obj):
     os.replace(tmp, path)
 
 
-def write_result(spec, result):
-    _atomic_write(spec["result_file"], {"ok": True, "result": result})
+def write_result(spec, result, auth_key=None):
+    doc = {"ok": True, "result": result}
+    if auth_key:
+        doc = sign(doc, auth_key)
+    _atomic_write(spec["result_file"], doc)
 
 
 def write_error(spec, error, kind="retryable"):
@@ -118,7 +147,7 @@ def _classify(exc):
     return "retryable"
 
 
-def main(fn, argv=None):
+def main(fn, argv=None, auth_key=None):
     """Run fn(payload, spec) and translate its outcome into the result protocol.
 
     The original failure kind always reaches the result file: an explicit
@@ -128,6 +157,11 @@ def main(fn, argv=None):
     instead of dying with a traceback that the runner would read as a crash.
     """
     spec = load_spec(argv)
+    if auth_key and not verify(spec, auth_key):
+        # The spec names the paths this program writes to. An unsigned or altered spec
+        # is not something to act on: refuse before running anything.
+        write_error(spec, "spec mac mismatch", kind="permanent")
+        return 1
     hb = HeartbeatThread(spec).start()
     try:
         result = fn(spec.get("payload"), spec)
@@ -153,5 +187,5 @@ def main(fn, argv=None):
         write_error(spec, "result of %d bytes exceeds limit %d" % (len(blob), limit),
                     kind="malformed_output")
         return 1
-    write_result(spec, result)
+    write_result(spec, result, auth_key=auth_key)
     return 0
