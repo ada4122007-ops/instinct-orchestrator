@@ -50,7 +50,7 @@ import urllib.parse
 import urllib.request
 
 from .agent import RESULT_ACCEPTANCE  # noqa: F401  (documented result contract)
-from .modelclient import DEFAULT_KEY_ENV, model_label
+from .modelclient import DEFAULT_KEY_ENV, model_label, provider_count_problem
 from .pipeline import Pipeline
 from .roles import REVIEW_PATHS
 from .service import Service, build_client, build_pinned_provider_client, load_config, ConfigError, real_provider_available
@@ -548,10 +548,16 @@ def _run(env, api, client, out, reviewer_client, claims):
             sv_cfg["gemini_model"] = env["GEMINI_MODEL"].strip()
         try:
             svc_client = client or build_client(load_config(sv_cfg), env)
-            svc = Service(sv_cfg, client=svc_client)
         except ConfigError as e:
             out("config error: %s" % e)
             return 2
+        warn, refused = provider_count_problem(svc_client)
+        if warn:
+            out("warning: %s" % warn)
+        if refused and client is None:
+            out("error: %s" % refused)
+            return 2
+        svc = Service(sv_cfg, client=svc_client)
         svc.extra_verifiers["nonempty_answer"] = _nonempty_answer
         rev_client = reviewer_client
         if rev_client is None and cfg["reviewer_model"] and client is None:
