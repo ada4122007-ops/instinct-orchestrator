@@ -58,10 +58,12 @@ class TestLenientVerdict(unittest.TestCase):
         self.assertEqual(r["raw_text"], "totally not json")
         r = ModelWorker(MockModelClient(ACCEPT_BARE)).run({"prompt": "p", "lenient_reply": True})
         self.assertTrue(r["parsed"])
-        # strict mode (planner, worker, single-call) is unchanged
+        # strict mode still refuses a bare verdict. The mock carries two replies because a
+        # wrong-shape object now costs one repair call before the refusal (see
+        # tests/test_p3_model_repair.py); the refusal itself is unchanged.
         from orchestrator.modelclient import MalformedModelOutput
         with self.assertRaises(MalformedModelOutput):
-            ModelWorker(MockModelClient(ACCEPT_BARE)).run({"prompt": "p"})
+            ModelWorker(MockModelClient(ACCEPT_BARE, ACCEPT_BARE)).run({"prompt": "p"})
 
 
 class TestReviewPaths(unittest.TestCase):
