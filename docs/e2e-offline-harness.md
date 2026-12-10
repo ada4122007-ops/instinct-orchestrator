@@ -21,7 +21,21 @@ verification engine, the real result export.
 `Offline()` replaces `socket.socket.connect`, `connect_ex`,
 `socket.create_connection`, `getaddrinfo` and `gethostbyname` with functions that
 record the attempt and raise `NetworkBlocked`. A test that runs a task inside the
-block either finishes without a connection or fails. There is no third outcome.
+block either finishes without a connection or fails.
+
+That is the whole claim. The block covers the doors a client library actually
+reaches for: a host is resolved through `getaddrinfo` and connected through
+`connect`/`connect_ex`. It does not cover a socket that was created and connected
+before the block, the datagram and raw paths (`sendto`, `sendmsg`), listening
+(`bind`, `create_server`), or code holding its own reference to one of those
+functions from before the block. Those are out of scope; a test that needs them
+blocked has to do it itself.
+
+Entering the block is atomic: if one entry point refuses to be replaced, the ones
+already replaced are put back and the original error is re-raised. Leaving
+restores everything it patched; if an entry cannot be put back it stays recorded
+for a retry and the failure is raised as `NetworkNotRestored` rather than
+swallowed.
 
 `HarnessSelfTest` exists so the guard cannot rot into a no-op: it asserts that a
 connection is blocked and recorded, that the block is lifted on exit, and that
