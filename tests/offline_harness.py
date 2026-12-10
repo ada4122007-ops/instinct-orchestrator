@@ -53,6 +53,10 @@ class Offline:
     def __init__(self):
         self.attempts = []
         self._saved = {}
+        # (name, error) for every entry a restore could not put back. Kept on the
+        # instance so a restore failure is never lost when another exception is
+        # already on its way out.
+        self.restore_failures = []
 
     def _blocked(self, name):
         def blocked(*args, **kwargs):
@@ -80,6 +84,8 @@ class Offline:
             try:
                 self._restore()
             except NetworkNotRestored:
+                # Recorded in self.restore_failures; the install error is still the
+                # one that comes out, unchanged.
                 pass
             raise
         return self
@@ -99,6 +105,7 @@ class Offline:
                 setattr(target, name, original)
             except BaseException as e:
                 self._saved[name] = (target, original)
+                self.restore_failures.append((name, e))
                 failures[name] = e
         if failures:
             raise NetworkNotRestored(
@@ -111,8 +118,8 @@ class Offline:
         except NetworkNotRestored:
             if exc[1] is None:
                 raise
-            # A failing test is already on its way out: report the restore failure
-            # without replacing the failure that caused it.
+            # A failing test is already on its way out: the restore failure stays
+            # recorded in self.restore_failures instead of replacing it.
         return False
 
     def __bool__(self):
