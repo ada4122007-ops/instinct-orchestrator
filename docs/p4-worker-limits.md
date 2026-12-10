@@ -51,3 +51,18 @@ limits means no limits; a worker without limits still completes; a memory hog, a
 spinner and an unbounded writer are each stopped; a limit applies to one worker while
 another on the same service keeps running; a worker's own failure keeps its message and
 kind; and hitting the memory limit reports `MemoryError` rather than a signature error.
+
+## Two things these limits are not
+
+**They are not a sandbox.** A worker with limits is still a process with the operator's
+filesystem permissions and network access. Limits bound how much it can consume; they do
+not confine what it can reach. Isolation is a different mechanism and is not claimed
+here.
+
+**They do not fail the same way.** Exceeding `cpu_seconds` ends the process with a
+signal (`SIGXCPU`, then `SIGKILL` at the hard limit). Exceeding `address_space_bytes`
+usually surfaces inside the worker as a `MemoryError` before the kernel has to kill
+anything, and exceeding `file_bytes` raises `SIGXFSZ` on the write that crosses the
+line. The attempt fails either way and the worker's own report is what is read, but the
+classification of *how* it failed differs by limit, and the tests pin each case rather
+than assuming one signal for all of them.
