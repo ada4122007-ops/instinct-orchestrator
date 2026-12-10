@@ -246,7 +246,7 @@ class Orchestrator:
                  retry_policy=None, verification=None, quarantine_threshold=3,
                  instance_id=None, workdir=None, poll_interval=0.02,
                  on_progress_stall="record", env_allow=None, keep_artifacts=False,
-                 ownership_ttl=None, allow_spec_command_verifier=False):
+                 ownership_ttl=None, allow_spec_command_verifier=False, scrub=None):
         if isinstance(max_inflight, bool) or not isinstance(max_inflight, int) or max_inflight < 1:
             raise OrchestratorError("max_inflight must be an int >= 1")
         if on_progress_stall not in ("record", "fail"):
@@ -275,6 +275,11 @@ class Orchestrator:
         self._owner_token = None
         self.retry_policy = retry_policy or policy.RetryPolicy()
         self.verifier = verification or VerificationEngine()
+        # `scrub` is a callable the service supplies when it knows the operator's secret
+        # values: every string that leaves this module for the store passes through it.
+        # It is None by default, so a bare orchestrator (tests, embedders) behaves
+        # exactly as before.
+        self.scrub = scrub
         self.allow_spec_command_verifier = bool(allow_spec_command_verifier)
         if allow_spec_command_verifier:
             self.verifier.allow_spec_command = True
@@ -283,6 +288,7 @@ class Orchestrator:
 
         self.core = TaskCore(self.db_path, clock=clock, lease_seconds=lease_seconds,
                              write_fence=self._write_fence_hook)
+
         self.store = OrchestrationStore(self.db_path, clock)
         self.registry = WorkerRegistry(self.store, clock, worker_ttl=worker_ttl,
                                        quarantine_threshold=quarantine_threshold,
@@ -301,6 +307,21 @@ class Orchestrator:
         self.tick_count = 0
         self.errors = 0
         self._default_env_allow = env_allow
+
+    def _clean(self, value):
+        """Pass a value through the service's scrubber, when one was supplied.
+
+        Applied to every string this module hands to the store: a worker's own failure
+        text, its stderr tail and a verifier's evidence can each carry a value the
+        operator declared secret, and the store is durable. A scrubber that raises must
+        never turn a task failure into an internal error, so it is wrapped.
+        """
+        if self.scrub is None or value is None:
+            return value
+        try:
+            return self.scrub(value)
+        except Exception:      # noqa: BLE001 - a scrubber must not fail a task
+            return value
 
     # ------------------------------------------------------------------ #
     # lifecycle
@@ -1149,14 +1170,16 @@ class Orchestrator:
             return
         self._safe_state(a, models.EXECUTION_DONE, "execution finished",
                          outcome=out.status,
-                         evidence=json.dumps(out.evidence, sort_keys=True, default=str))
+                         evidence=self._clean(json.dumps(out.evidence, sort_keys=True, default=str)))
         digest = models.result_digest(out.result)
         self.store.event("execution_finished", task_id=a["task_id"], worker_id=a["worker_id"],
                          assignment_id=a["assignment_id"],
-                         detail={"outcome": out.status, "kind": out.kind, "error": out.error,
-                                 "duration": now - a["started_at"], "exit_code": out.exit_code,
-                                 "result_digest": digest,
-                                 "evidence": out.evidence})
+                         detail=self._clean({"outcome": out.status, "kind": out.kind,
+                                             "error": out.error,
+                                             "duration": now - a["started_at"],
+                                             "exit_code": out.exit_code,
+                                             "result_digest": digest,
+                                             "evidence": out.evidence}))
         if out.status == "failed":
             self._fail_attempt(a, ctx, models.normalize_kind(out.kind), out.error, now, report,
                                evidence=out.evidence)
@@ -1237,8 +1260,8 @@ class Orchestrator:
             self._drop_ctx(a["assignment_id"])
             return
         if vr.passed:
-            payload = {"output": out.result, "verification": vr.to_json(),
-                       "worker_evidence": out.evidence}
+            payload = self._clean({"output": out.result, "verification": vr.to_json(),
+                                   "worker_evidence": out.evidence})
             try:
                 json.dumps(payload, sort_keys=True, allow_nan=False)
             except (TypeError, ValueError):
@@ -1268,8 +1291,9 @@ class Orchestrator:
             self.registry.record_result(ctx.worker_id, True)
             self.store.event("verification_passed", task_id=a["task_id"],
                              worker_id=a["worker_id"], assignment_id=a["assignment_id"],
-                             detail={"verifier": vr.verifier, "reasons": vr.reasons,
-                                     "evidence": vr.evidence, "result_digest": digest})
+                             detail=self._clean({"verifier": vr.verifier, "reasons": vr.reasons,
+                                                 "evidence": vr.evidence,
+                                                 "result_digest": digest}))
             row = self.core.get(a["task_id"])
             self.store.event("completed", task_id=a["task_id"], worker_id=a["worker_id"],
                              assignment_id=a["assignment_id"],
@@ -1284,9 +1308,9 @@ class Orchestrator:
                                verification_status="failed")
         self.store.event("verification_failed", task_id=a["task_id"], worker_id=a["worker_id"],
                          assignment_id=a["assignment_id"],
-                         detail={"verifier": vr.verifier, "reasons": vr.reasons,
-                                 "evidence": vr.evidence, "failures": vf,
-                                 "policy": spec.on_verification_failure})
+                         detail=self._clean({"verifier": vr.verifier, "reasons": vr.reasons,
+                                             "evidence": vr.evidence, "failures": vf,
+                                             "policy": spec.on_verification_failure}))
         if spec.on_verification_failure == "reassign":
             self.store.ban_worker(a["task_id"], ctx.worker_id)
             self.store.event("worker_banned", task_id=a["task_id"], worker_id=a["worker_id"],
@@ -1320,8 +1344,8 @@ class Orchestrator:
                             policy=self.retry_policy)
         try:
             self.core.fail(a["task_id"], ctx.attempt_id, ctx.fence,
-                           error="%s: %s" % (kind, error or ""), worker=ctx.worker_id,
-                           retry=dec.retry)
+                           error=self._clean("%s: %s" % (kind, error or "")),
+                           worker=ctx.worker_id, retry=dec.retry)
         except (StaleAttempt, IllegalTransition, NotFound, ValidationError, TaskError) as e:
             self.store.event("stale_failure_rejected", task_id=a["task_id"],
                              worker_id=a["worker_id"], assignment_id=a["assignment_id"],
@@ -1329,8 +1353,8 @@ class Orchestrator:
             self._safe_state(a, models.ABANDONED, "failure report rejected: %s" % e)
             self._drop_ctx(a["assignment_id"])
             return
-        fields = dict(outcome="failed", failure_kind=kind, error=str(error),
-                      evidence=json.dumps(evidence or {}, sort_keys=True, default=str))
+        fields = dict(outcome="failed", failure_kind=kind, error=self._clean(str(error)),
+                      evidence=self._clean(json.dumps(evidence or {}, sort_keys=True, default=str)))
         if dec.retry:
             self.store.update_task(a["task_id"], backoff_until=now + dec.delay,
                                    retry_delay=dec.delay, last_failure_kind=kind,
