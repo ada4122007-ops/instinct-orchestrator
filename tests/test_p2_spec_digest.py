@@ -27,6 +27,20 @@ from orchestrator import store as store_mod  # noqa: E402
 from orchestrator.store import OrchestrationStore  # noqa: E402
 
 
+def _raw_task_update(store, task_id, **fields):
+    """Write orch_tasks columns directly, behind the storage interface.
+
+    Used only to build states the interface now refuses: an unpinned task (the way
+    a task from before spec identity looks) and a governing field edited out of
+    band, which is the tampering the digest check exists to catch. The public
+    update_task refuses both, deliberately.
+    """
+    q = ", ".join("%s=?" % k for k in fields)
+    with store.tx():
+        store._exec("UPDATE orch_tasks SET %s WHERE task_id=?" % q,
+                    (*fields.values(), task_id))
+
+
 class TestCanonicalDigest(unittest.TestCase):
     def spec(self, payload=None, **kw):
         return models.TaskSpec({} if payload is None else payload, **kw)
@@ -132,8 +146,10 @@ class TestDigestInLifecycle(Base):
     def test_a_changed_spec_is_not_dispatched(self):
         r = self.scripted()
         t = self.submit({"n": 1})
-        # edit a governing field behind the orchestrator's back
-        self.orch.store.update_task(t.task_id, acceptance=json.dumps({"name": "other"}))
+        # edit a governing field behind the orchestrator's back: the storage
+        # interface refuses this now, so the test writes the row directly
+        _raw_task_update(self.orch.store, t.task_id,
+                         acceptance=json.dumps({"name": "other"}))
         self.orch.tick()
         self.assertEqual(r.started, [], "a spec edited after approval must not run")
         self.assertTrue(self.digest_events(t.task_id, stage="dispatch"))
@@ -171,7 +187,8 @@ class TestDigestInLifecycle(Base):
         self.orch.tick()
         ctx = self.attempt(r)
         recorded = self.orch.store.get_task(t.task_id)["spec_digest"]
-        self.orch.store.update_task(t.task_id, acceptance=json.dumps({"name": "other"}))
+        _raw_task_update(self.orch.store, t.task_id,
+                         acceptance=json.dumps({"name": "other"}))
         ctx.set_outcome(models.RunOutcome("succeeded", result={"ok": 1},
                                           evidence={"spec_digest": recorded}))
         self.orch.tick()
@@ -211,7 +228,7 @@ class TestCompatibilityWindow(Base):
         t = self.submit({"n": 1}, requires=["x"])
         # a task that reached the store without a recorded digest, the way an
         # adopted orphan or a task from before spec identity did
-        self.orch.store.update_task(t.task_id, spec_digest=None)
+        _raw_task_update(self.orch.store, t.task_id, spec_digest=None, spec_status=None)
         self.orch.tick()
         self.assertEqual(len(self.backfill_events(t.task_id)), 1)
         recorded = self.orch.store.get_task(t.task_id)["spec_digest"]
@@ -225,7 +242,7 @@ class TestCompatibilityWindow(Base):
         """The store arbitrates with one conditional UPDATE: the second caller
         cannot overwrite the first digest and cannot record a second one."""
         t = self.submit({"n": 1})
-        self.orch.store.update_task(t.task_id, spec_digest=None)
+        _raw_task_update(self.orch.store, t.task_id, spec_digest=None, spec_status=None)
         first, won1 = self.orch.store.pin_spec_digest(
             t.task_id, "a" * 64, specdigest.STATUS_PINNED)
         second, won2 = self.orch.store.pin_spec_digest(
@@ -241,7 +258,7 @@ class TestCompatibilityWindow(Base):
         fields. Exactly one pins; both end up holding the same digest."""
         import threading
         t = self.submit({"n": 1})
-        self.orch.store.update_task(t.task_id, spec_digest=None)
+        _raw_task_update(self.orch.store, t.task_id, spec_digest=None, spec_status=None)
         results = []
         barrier = threading.Barrier(2)
 
@@ -315,7 +332,7 @@ class TestCompatibilityWindow(Base):
         limit instead of leaving the record to be read as proof of history."""
         r = self.scripted(caps=["x"])
         t = self.submit({"n": 1}, requires=["x"])
-        self.orch.store.update_task(t.task_id, spec_digest=None)
+        _raw_task_update(self.orch.store, t.task_id, spec_digest=None, spec_status=None)
         self.orch.tick()
         d = self.detail(self.backfill_events(t.task_id)[0])
         self.assertEqual(d["digest"], self.orch.store.get_task(t.task_id)["spec_digest"])
@@ -330,7 +347,7 @@ class TestCompatibilityWindow(Base):
         self.scripted("w2", caps=["y"])
         fresh = self.submit({"n": 1}, requires=["x"])
         legacy = self.submit({"n": 2}, requires=["y"])
-        self.orch.store.update_task(legacy.task_id, spec_digest=None)
+        _raw_task_update(self.orch.store, legacy.task_id, spec_digest=None, spec_status=None)
         self.orch.tick()
         self.assertEqual(self.orch.store.get_task(fresh.task_id)["spec_status"],
                          specdigest.STATUS_PINNED)
