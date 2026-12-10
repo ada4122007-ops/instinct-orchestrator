@@ -210,6 +210,37 @@ class HarnessSelfTest(unittest.TestCase):
         # a plain socket can still be created and closed: only connecting is blocked
         socket.socket().close()
 
+    def test_a_partial_install_is_rolled_back(self):
+        # A socket entry point that refuses to be replaced must not leave the module
+        # half-blocked: what was already patched has to be put back and the error
+        # re-raised as it was.
+        class Hostile:
+            def __init__(self):
+                object.__setattr__(self, "connect", original_connect)
+                object.__setattr__(self, "connect_ex", original_connect_ex)
+
+            def __setattr__(self, name, value):
+                if name == "connect_ex":
+                    raise OSError("attribute is read-only")
+                object.__setattr__(self, name, value)
+
+        original_socket = socket.socket
+        original_connect = socket.socket.connect
+        original_connect_ex = socket.socket.connect_ex
+        hostile = Hostile()
+        socket.socket = hostile
+        try:
+            with self.assertRaises(OSError):
+                Offline().__enter__()
+            self.assertIs(hostile.connect, original_connect,
+                          "the patched entry point was left blocked after a failed install")
+            self.assertIs(hostile.connect_ex, original_connect_ex)
+        finally:
+            socket.socket = original_socket
+        # and the module is still usable: a normal block installs and lifts cleanly
+        with Offline() as net:
+            self.assertEqual(net.attempts, [])
+
     def test_the_guard_records_nothing_for_pure_computation(self):
         with Offline() as net:
             sum(range(100))
