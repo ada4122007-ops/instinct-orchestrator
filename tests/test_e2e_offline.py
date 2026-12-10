@@ -26,7 +26,7 @@ for _p in (ROOT, HERE):
 
 import socket                                                          # noqa: E402
 
-from offline_harness import NetworkBlocked, Offline                    # noqa: E402
+from offline_harness import NetworkBlocked, NetworkNotRestored, Offline                    # noqa: E402
 from orchestrator.modelclient import MockModelClient                   # noqa: E402
 from orchestrator.pipeline import Pipeline                             # noqa: E402
 from orchestrator.service import Service, build_client                 # noqa: E402
@@ -247,13 +247,17 @@ class HarnessSelfTest(unittest.TestCase):
         with Offline() as net:
             self.assertEqual(net.attempts, [])
 
-    def test_a_restore_that_fails_does_not_stop_the_others(self):
-        # Restoring one entry can fail too; the rest must still be put back.
+    def test_a_restore_that_fails_is_reported_and_kept_for_a_retry(self):
+        # Restoring one entry can fail too. The rest must still be put back, the
+        # failure must surface, and the entry that failed must stay retryable.
         restored = []
+        state = {"refuse": True}
 
-        class RefusesRestore:
+        class Stubborn:
             def __setattr__(self, name, value):
-                raise OSError("cannot put this one back")
+                if state["refuse"]:
+                    raise OSError("cannot put this one back")
+                object.__setattr__(self, name, value)
 
         class Accepts:
             def __init__(self):
@@ -264,13 +268,22 @@ class HarnessSelfTest(unittest.TestCase):
                 if value == "original":
                     restored.append(name)
 
+        stubborn, accepts = Stubborn(), Accepts()
         harness = Offline()
-        harness._saved = {"connect": (RefusesRestore(), "original"),
-                          "getaddrinfo": (Accepts(), "original")}
-        harness._restore()
+        harness._saved = {"connect": (stubborn, "original"),
+                          "getaddrinfo": (accepts, "original")}
+        with self.assertRaises(NetworkNotRestored) as caught:
+            harness._restore()
+        self.assertIn("connect", str(caught.exception))
         self.assertEqual(restored, ["getaddrinfo"],
                          "a failed restore stopped the remaining entries")
+        self.assertIn("connect", harness._saved,
+                      "the entry that could not be restored was dropped instead of kept")
+        # the kept entry can be retried once the target accepts it again
+        state["refuse"] = False
+        harness._restore()
         self.assertEqual(harness._saved, {})
+        self.assertEqual(stubborn.connect, "original")
 
     def test_the_guard_records_nothing_for_pure_computation(self):
         with Offline() as net:
