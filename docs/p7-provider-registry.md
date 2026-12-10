@@ -1,0 +1,43 @@
+# P7: the provider registry (draft)
+
+`docs/p4-provider-contract.md` describes the rules a provider layer has to hold. This
+item starts implementing them, in the smallest piece that stands on its own: the layer
+that decides **which providers may be asked, what they may be asked, and in what order**.
+It is deliberately not wired into `build_client` yet, and it adds no provider: that is
+the next step, after this one is reviewed.
+
+## What it enforces
+
+| rule from the contract | how |
+| --- | --- |
+| one entry per connection boundary | `ProviderEntry.boundary` is (provider, base URL, key variable). Two entries with the same boundary are one provider, however many model names they carry; a different base URL or key is a second boundary. |
+| `allowed_tasks` is two constraints | the registry holds the consumer's list; each entry holds its own. Routing happens only inside the intersection. An entry with no list accepts whatever the consumer may request, and the consumer's list still applies, so neither side can widen the other. |
+| the fallback order is explicit | `fallback_order` names the providers in the order they may be tried. An enabled provider the order does not name is never used, and nothing is inferred from configuration order or from the order models were listed in. |
+| `auth_invalid` excludes operationally | `exclude(provider, reason)` takes a provider out of the chain for the process, keeps the reason, and leaves `enabled` in the configuration alone. `reinstate()` is for an operator who fixed the key. |
+| no key in the layer | an entry carries the *name* of the environment variable that holds its key, never the key. |
+
+`chain_entries(task)` returns entries shaped for the existing `FallbackChain`, so the
+retry and backoff policy from P5 applies unchanged: this layer selects, the chain spends.
+
+## What it does not do yet
+
+- **It is not wired in.** `build_client` still builds a chain directly from the
+  environment. Wiring it is a behaviour change and belongs with the next item, after this
+  layer is reviewed.
+- **No real provider is added.** The tests build every entry around a mock; nothing here
+  contacts a network or reads a key.
+- **The task names are not declared by the service yet.** `consumer_tasks` is a parameter
+  with no default caller; the service has to say which task names it may request before
+  the intersection means anything in production.
+- **The schema check/repair question from the contract is still open** (adapter or router)
+  and is not touched here.
+
+## Tests
+
+`tests/test_p7_provider_registry.py` (18, offline): order comes from `fallback_order` and
+not from configuration order; an enabled provider outside the order is skipped with its
+reason; the intersection filters both ways; a task the consumer may not request is refused
+outright; nothing eligible is an error that names each reason; exclusion keeps its reason
+and does not touch the entry; a chain built from the registry runs, falls back on a
+failure, and leaves an excluded provider out entirely; two entries on one boundary are one
+provider while a second base URL or key is a second boundary.
