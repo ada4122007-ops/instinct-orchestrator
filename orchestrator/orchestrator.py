@@ -63,6 +63,12 @@ from .verification import VerificationEngine, VerificationContext
 SPEC_DIGEST_PARK_SECONDS = 3600.0
 
 
+# What a field becomes when the scrubber itself fails: the content is withheld rather
+# than stored raw, because a value that was meant to be scrubbed is exactly the value that
+# can carry a secret.
+WITHHELD_REDACTION_FAILED = "[withheld: redaction failed]"
+
+
 class OrchestratorError(Exception):
     pass
 
@@ -280,6 +286,9 @@ class Orchestrator:
         # It is None by default, so a bare orchestrator (tests, embedders) behaves
         # exactly as before.
         self.scrub = scrub
+        # How many fields were withheld because the scrubber raised. A non-zero value is a
+        # safe diagnostic on its own and never contains the content it replaced.
+        self.redact_failures = 0
         self.allow_spec_command_verifier = bool(allow_spec_command_verifier)
         if allow_spec_command_verifier:
             self.verifier.allow_spec_command = True
@@ -313,15 +322,30 @@ class Orchestrator:
 
         Applied to every string this module hands to the store: a worker's own failure
         text, its stderr tail and a verifier's evidence can each carry a value the
-        operator declared secret, and the store is durable. A scrubber that raises must
-        never turn a task failure into an internal error, so it is wrapped.
+        operator declared secret, and the store is durable.
+
+        A scrubber that raises must not turn a task failure into an internal error, but it
+        must not leave the content unscrubbed either: continuing to record raw text after
+        a failed scrub stores exactly the secret the scrubber exists to remove. So the
+        failure is contained twice over -- the task carries on, and the content that could
+        not be scrubbed is withheld and replaced by a fixed marker that cannot contain the
+        input. A container falls back to scrubbing each leaf, so one bad value does not
+        cost the whole record.
         """
         if self.scrub is None or value is None:
             return value
         try:
             return self.scrub(value)
         except Exception:      # noqa: BLE001 - a scrubber must not fail a task
-            return value
+            if isinstance(value, str):
+                self.redact_failures += 1
+                return WITHHELD_REDACTION_FAILED
+            if isinstance(value, dict):
+                return {k: self._clean(v) for k, v in value.items()}
+            if isinstance(value, (list, tuple)):
+                return [self._clean(v) for v in value]
+            self.redact_failures += 1
+            return None
 
     # ------------------------------------------------------------------ #
     # lifecycle
