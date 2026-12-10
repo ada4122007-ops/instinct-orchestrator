@@ -67,6 +67,16 @@ class ProviderEntry:
         return (self.provider, self.base_url or "", self.key_env or "")
 
     @property
+    def settings(self):
+        """Everything about this entry except which connection it is.
+
+        Two entries on one boundary are the same provider only if this matches: otherwise
+        one of them would be silently dropped along with its models or its task list.
+        """
+        return (tuple(self.models), self.allowed_tasks, self.enabled, self.health,
+                self.capacity, self.inflight, self.notes)
+
+    @property
     def available(self):
         """Whether this entry may be used right now, from what it declared."""
         if self.health != "ok":
@@ -119,13 +129,26 @@ class ProviderRegistry:
 
     # -- eligibility ---------------------------------------------------- #
     def boundaries(self):
-        """One entry per connection boundary, first one wins, order kept."""
-        seen, out = set(), []
+        """One entry per connection boundary, in configuration order.
+
+        A repeated boundary is only collapsed when the two entries say the same thing:
+        the same models, the same tasks, the same settings. Two entries that share a
+        connection but disagree about its models, its tasks or its limits are a
+        configuration mistake, and guessing which one the operator meant is how a provider
+        silently loses a model or a task. That case raises instead.
+        """
+        seen, out = {}, []
         for entry in self.entries:
-            if entry.boundary in seen:
+            first = seen.get(entry.boundary)
+            if first is None:
+                seen[entry.boundary] = entry
+                out.append(entry)
                 continue
-            seen.add(entry.boundary)
-            out.append(entry)
+            if first.settings != entry.settings:
+                raise ProviderError(
+                    "two entries for the same connection %s disagree (%r vs %r); "
+                    "keep one, or give the second its own base URL or key variable"
+                    % (entry.provider, first.settings, entry.settings))
         return out
 
     def _ordered(self):
@@ -183,17 +206,25 @@ class ProviderRegistry:
         return out
 
     # -- operational exclusion ------------------------------------------ #
-    def mark_health(self, provider, health):
-        """Record a health observation for a provider, for the next eligibility pass."""
-        for entry in self.entries:
-            if entry.provider == provider:
-                entry.health = None if health is None else str(health).strip().lower()
+    def mark_health(self, target, health):
+        """Record a health observation for one connection, for the next eligibility pass.
 
-    def mark_inflight(self, provider, inflight):
-        """Record how many calls this connection currently has in flight."""
-        for entry in self.entries:
-            if entry.provider == provider:
-                entry.inflight = max(0, int(inflight))
+        `target` is a `ProviderEntry`, a boundary tuple, or a provider name; a name updates
+        every connection that provider owns, which is the explicit bulk form.
+        """
+        state = None if health is None else str(health).strip().lower()
+        for boundary in self._boundaries_of(target):
+            for entry in self.entries:
+                if entry.boundary == boundary:
+                    entry.health = state
+
+    def mark_inflight(self, target, inflight):
+        """Record how many calls one connection currently has in flight."""
+        count = max(0, int(inflight))
+        for boundary in self._boundaries_of(target):
+            for entry in self.entries:
+                if entry.boundary == boundary:
+                    entry.inflight = count
 
     def exclude(self, target, reason="auth rejected"):
         """Take a connection out of the chain for this process and remember why.
