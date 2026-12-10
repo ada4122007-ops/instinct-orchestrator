@@ -95,5 +95,74 @@ class DigestCoversGoverningFieldsTests(unittest.TestCase):
             self.assertNotIn(name, doc)
 
 
+def _overlaps(groups):
+    """Problems with a set of field groups: a repeat inside one, or a field in two.
+
+    Kept in the test file on purpose: it is the checker the assertions below use,
+    and it is exercised on a crafted overlap so a broken checker cannot pass by
+    finding nothing.
+    """
+    seen, problems = {}, []
+    for name, fields in groups.items():
+        if len(fields) != len(set(fields)):
+            problems.append("repeat inside %s" % name)
+        for field in fields:
+            if field in seen:
+                problems.append("%s in %s and %s" % (field, seen[field], name))
+            seen[field] = name
+    return problems
+
+
+class PartitionTests(unittest.TestCase):
+    """The three groups must be a partition of the model's fields, not three lists."""
+
+    def groups(self):
+        return {"payload": specdigest.PAYLOAD, "governing": specdigest.GOVERNING,
+                "non_governing": specdigest.NON_GOVERNING}
+
+    def test_no_field_sits_in_two_groups_or_twice_in_one(self):
+        self.assertEqual(_overlaps(self.groups()), [])
+
+    def test_the_overlap_check_fires_on_a_crafted_overlap(self):
+        self.assertTrue(_overlaps({"a": ("x",), "b": ("x",)}))
+        self.assertTrue(_overlaps({"a": ("x", "x")}))
+
+    def test_the_three_groups_are_exactly_the_model_fields(self):
+        union = set(specdigest.PAYLOAD) | set(specdigest.GOVERNING) | set(specdigest.NON_GOVERNING)
+        self.assertEqual(union, set(models.TaskSpec.__slots__))
+        self.assertEqual(len(union), len(models.TaskSpec.__slots__))
+
+    def test_every_role_carries_a_written_reason(self):
+        self.assertTrue(specdigest.GOVERNING_REASON.strip())
+        for name in specdigest.NON_GOVERNING:
+            self.assertTrue(specdigest.NON_GOVERNING_REASONS.get(name, "").strip(), name)
+        for name, (role, reason) in specdigest.classification().items():
+            self.assertTrue(role.strip() and reason.strip(), name)
+
+
+class PayloadContentTests(unittest.TestCase):
+    """The payload is hashed by value: every shape of change must move the digest."""
+
+    def test_changing_a_value_changes_the_digest(self):
+        self.assertNotEqual(specdigest.digest(_spec(), {"prompt": "sum 1 and 2"}),
+                            specdigest.digest(_spec(), {"prompt": "sum 1 and 4"}))
+
+    def test_adding_a_key_changes_the_digest(self):
+        self.assertNotEqual(specdigest.digest(_spec(), {"prompt": "sum 1 and 2"}),
+                            specdigest.digest(_spec(), {"prompt": "sum 1 and 2", "lang": "py"}))
+
+    def test_removing_a_key_changes_the_digest(self):
+        self.assertNotEqual(specdigest.digest(_spec(), {"prompt": "sum 1 and 2", "lang": "py"}),
+                            specdigest.digest(_spec(), {"prompt": "sum 1 and 2"}))
+
+    def test_changing_a_nested_value_changes_the_digest(self):
+        self.assertNotEqual(specdigest.digest(_spec(), {"prompt": "p", "opts": {"n": 1}}),
+                            specdigest.digest(_spec(), {"prompt": "p", "opts": {"n": 2}}))
+
+    def test_changing_a_nested_key_changes_the_digest(self):
+        self.assertNotEqual(specdigest.digest(_spec(), {"prompt": "p", "opts": {"n": 1}}),
+                            specdigest.digest(_spec(), {"prompt": "p", "opts": {"n": 1, "m": 2}}))
+
+
 if __name__ == "__main__":
     unittest.main()
