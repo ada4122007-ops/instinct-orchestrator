@@ -341,7 +341,10 @@ class Orchestrator:
                 self.redact_failures += 1
                 return WITHHELD_REDACTION_FAILED
             if isinstance(value, dict):
-                return {k: self._clean(v) for k, v in value.items()}
+                # Keys carry secrets too (a provider name, a header, a variable), so the
+                # fallback scrubs both sides of the mapping rather than only the values.
+                return {(self._clean(k) if isinstance(k, str) else k): self._clean(v)
+                        for k, v in value.items()}
             if isinstance(value, (list, tuple)):
                 return [self._clean(v) for v in value]
             self.redact_failures += 1
