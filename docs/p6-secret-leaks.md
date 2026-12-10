@@ -36,8 +36,12 @@ Two properties are deliberate:
   task carries on and the content is withheld: `_clean` catches the exception and replaces
   that value with `WITHHELD_REDACTION_FAILED` ("[withheld: redaction failed]"), a fixed
   string that cannot contain the input. A container falls back to scrubbing each leaf, so
-  one unscrubbable value costs that value and not the whole record. `Orchestrator.redact_failures`
+  one unscrubbable value costs that value and not the whole record. Mapping keys are scrubbed
+  as well as values, because a key can carry a secret too. `Orchestrator.redact_failures`
   counts what was withheld, which is a diagnostic that carries none of the content.
+- **The broken scrubber's own words are never stored.** An exception raised while scrubbing
+  can quote the value it failed on, so nothing about that exception reaches the record: not
+  its message, not a traceback, not the input. Only the fixed marker and the counter do.
 
 ## What the tests check
 
@@ -54,6 +58,13 @@ Two properties are deliberate:
   the secret is nowhere in the database or the WAL, and `redact_failures` counted it;
 - one unscrubbable value among safe ones: the safe part of the record survives and only
   the value that could not be scrubbed is withheld;
+- a scrubber whose exception message quotes the secret: neither the secret nor the
+  exception's own words reach the database;
+- a secret hidden in a mapping key and in a list three levels down: withheld as well;
+- a full run that touches the failure, completion and verification paths: no event in the
+  store holds the secret;
+- after `PRAGMA wal_checkpoint(FULL)` and a fresh `Orchestrator` reopen: the secret is still
+  absent from the database bytes and from the events read back;
 - the `redact` helpers themselves: a traceback string, nested dict and keys, a lookalike
   value that must not be mangled, and a value below `MIN_SECRET_LEN` that is not treated
   as a secret at all.
