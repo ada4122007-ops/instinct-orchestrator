@@ -221,6 +221,73 @@ class TestCompatibilityWindow(Base):
         self.assertEqual(self.orch._record_spec_digest(spec), recorded)
         self.assertEqual(self.orch.store.get_task(t.task_id)["spec_digest"], recorded)
 
+    def test_the_pin_is_recorded_once_and_the_loser_reads_the_winner(self):
+        """The store arbitrates with one conditional UPDATE: the second caller
+        cannot overwrite the first digest and cannot record a second one."""
+        t = self.submit({"n": 1})
+        self.orch.store.update_task(t.task_id, spec_digest=None)
+        first, won1 = self.orch.store.pin_spec_digest(
+            t.task_id, "a" * 64, specdigest.STATUS_PINNED)
+        second, won2 = self.orch.store.pin_spec_digest(
+            t.task_id, "b" * 64, specdigest.STATUS_PINNED)
+        self.assertTrue(won1)
+        self.assertFalse(won2)
+        self.assertEqual(first, "a" * 64)
+        self.assertEqual(second, "a" * 64)
+        self.assertEqual(self.orch.store.get_task(t.task_id)["spec_digest"], "a" * 64)
+
+    def test_two_dispatchers_pinning_at_once_leave_one_digest(self):
+        """Two threads race on the same legacy task with different governing
+        fields. Exactly one pins; both end up holding the same digest."""
+        import threading
+        t = self.submit({"n": 1})
+        self.orch.store.update_task(t.task_id, spec_digest=None)
+        results = []
+        barrier = threading.Barrier(2)
+
+        def racer(name):
+            spec = self.orch._spec_for(t.task_id)
+            spec.acceptance = {"name": name}   # a different governing field per racer
+            barrier.wait()
+            results.append(self.orch._pin_spec_digest(spec, legacy=True))
+
+        threads = [threading.Thread(target=racer, args=(n,)) for n in ("one", "two")]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(10)
+        self.assertEqual(len(results), 2)
+        winners = [d for d, won in results if won]
+        self.assertEqual(len(winners), 1, "exactly one dispatcher may record the pin")
+        stored = self.orch.store.get_task(t.task_id)["spec_digest"]
+        self.assertEqual(stored, winners[0])
+        self.assertTrue(all(d == stored for d, _ in results),
+                        "the loser must read the winner's digest, not its own")
+
+    def test_a_result_cannot_be_accepted_twice(self):
+        """The signed result names its attempt, and the state machine refuses a
+        second acceptance: completion moves the task out of `running` inside the
+        same transaction, so a replayed result cannot land again."""
+        r = self.scripted(caps=["x"])
+        t = self.submit({"n": 1}, requires=["x"])
+        self.orch.tick()
+        ctx = self.attempt(r)
+        digest = self.orch.store.get_task(t.task_id)["spec_digest"]
+        ctx.set_outcome(models.RunOutcome("succeeded", result={"ok": 1},
+                                          evidence={"spec_digest": digest}))
+        self.orch.tick()
+        self.assertEqual(self.status_of(t.task_id), "completed")
+        a = self.orch.store.last_assignment(t.task_id)
+        with self.assertRaises(Exception) as caught:
+            self.orch.core.complete(t.task_id, a["attempt_id"], a["fence"],
+                                    result={"ok": 2})
+        self.assertIn("completed", str(caught.exception))
+        row = self.orch.core.get(t.task_id)
+        self.assertEqual(row["status"], "completed")
+        stored = json.dumps(json.loads(row["result"]))
+        self.assertIn('"ok": 1', stored)
+        self.assertNotIn('"ok": 2', stored, "the second result must not replace the first")
+
     def test_meta_is_not_passed_to_the_worker(self):
         r = self.scripted(caps=["x"])
         t = self.submit({"n": 1}, requires=["x"], meta={"secret_setting": "not-for-workers"})
