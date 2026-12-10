@@ -330,11 +330,13 @@ class HarnessSelfTest(unittest.TestCase):
         harness = Offline()
         with self.assertRaises(ValueError) as caught:
             with harness:
-                harness._saved = {"connect": (RefusesRestore(), "original")}
+                # an extra entry that refuses to be put back, on top of the real ones
+                harness._saved["bogus"] = (RefusesRestore(), "original")
                 raise body_error
         self.assertIs(caught.exception, body_error)
-        self.assertEqual([n for n, _ in harness.restore_failures], ["connect"])
-        self.assertIn("connect", harness._saved)
+        self.assertEqual([n for n, _ in harness.restore_failures], ["bogus"])
+        self.assertEqual(list(harness._saved), ["bogus"],
+                         "the real entry points were not all restored")
 
     def test_the_guard_records_nothing_for_pure_computation(self):
         with Offline() as net:
