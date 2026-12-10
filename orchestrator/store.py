@@ -45,6 +45,8 @@ CREATE TABLE IF NOT EXISTS orch_tasks(
   on_verification_failure TEXT NOT NULL DEFAULT 'retry',
   max_verification_failures INTEGER,
   idem_key TEXT,
+  spec_digest TEXT,
+  spec_status TEXT,
   backoff_until REAL,
   retry_delay REAL,
   last_failure_kind TEXT,
@@ -145,10 +147,24 @@ CREATE INDEX IF NOT EXISTS idx_orch_tasks_backoff ON orch_tasks(backoff_until);
 CREATE INDEX IF NOT EXISTS idx_orch_verif_task ON orch_verifications(task_id, id);
 """
 
+def _migrate(conn):
+    """Bring an existing database up to the current schema.
+
+    CREATE TABLE IF NOT EXISTS leaves an existing table alone, so a column added
+    to SCHEMA later has to be added here too. Idempotent: runs on every connect.
+    """
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(orch_tasks)")}
+    if "spec_digest" not in cols:
+        conn.execute("ALTER TABLE orch_tasks ADD COLUMN spec_digest TEXT")
+    if "spec_status" not in cols:
+        conn.execute("ALTER TABLE orch_tasks ADD COLUMN spec_status TEXT")
+
+
 TASK_FIELDS = frozenset({
     "priority", "requires", "depends_on", "acceptance", "deadline", "attempt_timeout",
     "heartbeat_timeout", "progress_timeout", "on_verification_failure",
-    "max_verification_failures", "idem_key", "backoff_until", "retry_delay",
+    "max_verification_failures", "idem_key", "spec_digest", "spec_status", "backoff_until",
+    "retry_delay",
     "last_failure_kind", "last_failure_at", "verification_status", "verification_failures",
     "last_progress_at", "last_assignment_id", "dispatched_count", "banned_workers",
     "updated_at",
@@ -268,6 +284,7 @@ class OrchestrationStore:
                 c.execute("PRAGMA journal_mode=WAL")
                 c.execute("PRAGMA synchronous=FULL")
                 c.executescript(SCHEMA)
+                _migrate(c)
             except BaseException:
                 c.close()
                 raise
@@ -419,6 +436,30 @@ class OrchestrationStore:
         with self.tx():
             self._exec("UPDATE orch_tasks SET %s WHERE task_id=?" % q,
                        (*fields.values(), task_id))
+
+    def pin_spec_digest(self, task_id, digest, status):
+        """Record a task's spec digest exactly once, atomically.
+
+        The write is a single conditional UPDATE: the row is only touched while
+        spec_digest is still NULL. Two dispatchers racing on the same legacy task
+        therefore cannot both pin it, and they cannot pin two different digests:
+        SQLite runs the statement atomically inside the store's write transaction,
+        so exactly one caller's digest lands and every other caller reads that one
+        back. The status is written in the same statement, so a pinned task never
+        exists without the classification that says what the pin is worth.
+
+        Returns (digest, won): the digest now recorded, and whether this caller is
+        the one that recorded it. Only the winner should emit the audit event.
+        """
+        with self.tx():
+            cur = self._exec(
+                "UPDATE orch_tasks SET spec_digest=?, spec_status=?, updated_at=? "
+                "WHERE task_id=? AND spec_digest IS NULL",
+                (digest, status, self.clock(), task_id))
+            won = cur.rowcount == 1
+            row = self._exec("SELECT spec_digest FROM orch_tasks WHERE task_id=?",
+                             (task_id,)).fetchone()
+        return (row["spec_digest"] if row is not None else None), won
 
     def ban_worker(self, task_id, worker_id):
         with self.tx():

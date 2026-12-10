@@ -1,0 +1,64 @@
+P2 spec-identity branch: local test run
+
+Branch:   fix/p2-spec-digest-2026-12-10
+Commit:   the tree this run used is byte-identical (SHA-256 per file) to the
+          branch content; commit id is recorded in the review package.
+Runner:   python3 unittest, one module per process, Python 3.10
+Result:   811 tests, 0 failures, 0 errors, 0 skipped, 52 modules
+
+This is a LOCAL run. It is not a GitHub Actions run: CI is not enabled on this
+repository yet, and that remains an open item.
+
+Per module:
+  test_agent_model                             37
+  test_core                                    23
+  test_deploy                                  22
+  test_final_audit                             14
+  test_gemini_analyst                          19
+  test_github_runner                           34
+  test_hardening                               54
+  test_http_api                                 7
+  test_mc_worker                               13
+  test_orch_cli                                 4
+  test_orch_invariants                         20
+  test_orch_lifecycle                          34
+  test_orch_models                             18
+  test_orch_process                            12
+  test_orch_recovery                            9
+  test_orch_registry                           18
+  test_orch_review_fixes                       24
+  test_orch_scheduler                          22
+  test_orch_stability                           8
+  test_orch_store                              23
+  test_p2_audit_alerting                        3
+  test_p2_audit_e06                             4
+  test_p2_audit_malformed                       2
+  test_p2_audit_n07                             2
+  test_p2_audit_n10                             1
+  test_p2_audit_n10_extra                       4
+  test_p2_audit_provider_count                  4
+  test_p2_audit_schema_message                  2
+  test_p2_audit_verification                    5
+  test_p2_ownership_and_deps                   13
+  test_p2_ownership_hardening                   6
+  test_p2_prose_verification                   12
+  test_p2_recovery_terminate_hardening          7
+  test_p2_semantic_verification                18
+  test_p2_spec_digest                          32
+  test_p3_chatgpt_bridge                        7
+  test_p3_chatgpt_channel                      17
+  test_p3_cli_prompt                            4
+  test_p3_effect_gate                           9
+  test_p3_expected_answer                       6
+  test_p3_model_repair                          9
+  test_p3_quota_class                           9
+  test_p3_redaction                             6
+  test_p3_runtime_secrets                      10
+  test_p3_worker_auth                           8
+  test_p3_worker_hook                          12
+  test_p6_actions_run                          15
+  test_pipeline                                41
+  test_reviewer_parse                          18
+  test_service                                 22
+  test_stage7                                  43
+  test_stage9                                  45

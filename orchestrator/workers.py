@@ -81,10 +81,11 @@ class AttemptContext:
                  "last_heartbeat_at", "last_progress_at", "progress_notes", "outcome",
                  "finished_at", "killed", "pid", "proc", "thread", "runner", "on_finish",
                  "stdout_path", "stderr_path", "spec_path", "result_path", "heartbeat_path",
-                 "detached")
+                 "detached", "spec_digest")
 
     def __init__(self, *, task_id, assignment_id, worker_id, attempt, attempt_id, fence, spec,
-                 payload, workdir, started_at, deadline=None, clock=time.time, on_finish=None):
+                 payload, workdir, started_at, deadline=None, clock=time.time, on_finish=None,
+                 spec_digest=None):
         self.task_id = task_id
         self.assignment_id = assignment_id
         self.worker_id = worker_id
@@ -93,6 +94,9 @@ class AttemptContext:
         self.fence = fence
         self.spec = spec
         self.payload = payload
+        # Digest of the governing spec fields, handed to the worker so its result
+        # names the spec version it actually ran under (see specdigest).
+        self.spec_digest = spec_digest
         self.workdir = workdir
         self.started_at = started_at
         self.deadline = deadline
@@ -201,9 +205,18 @@ class ThreadRunner(Runner):
                                               evidence={"exception": type(e).__name__}))
             return
         if isinstance(out, models.RunOutcome):
+            # An in-process worker is handed its spec by this runner, so the runner is
+            # the boundary that can name the spec version: record it the way a worker
+            # process echoes it in its result.
+            if (out.status == "succeeded" and isinstance(out.evidence, dict)
+                    and "spec_digest" not in out.evidence):
+                out.evidence["spec_digest"] = ctx.spec_digest
             ctx.set_outcome(out)
         else:
-            ctx.set_outcome(models.RunOutcome("succeeded", result=out))
+            # Behave like a real worker: a successful result names the spec version
+            # this attempt was handed, so the spec-identity check sees a normal result.
+            ctx.set_outcome(models.RunOutcome("succeeded", result=out,
+                                              evidence={"spec_digest": ctx.spec_digest}))
 
     def poll(self, ctx):
         return ctx.outcome
@@ -291,6 +304,7 @@ class ProcessRunner(Runner):
             "heartbeat_interval": 0.2,
             "max_result_bytes": self.max_result_bytes,
             "priority": ctx.spec.priority,
+            "spec_digest": getattr(ctx, "spec_digest", None),
         }
         if self.auth_key:
             spec = workerlib.sign(spec, self.auth_key)
@@ -370,6 +384,22 @@ class ProcessRunner(Runner):
         if self.auth_key and not workerlib.verify(payload, self.auth_key):
             return models.RunOutcome("failed", error="result mac mismatch",
                                      kind="permanent", evidence=ev, exit_code=rc)
+        if self.auth_key and isinstance(payload, dict):
+            # The mac authenticates the document; these two fields bind it to this
+            # attempt. The mac covers them (workerlib.sign hashes every field), so a
+            # signed result copied from another task, or from another attempt of the
+            # same task, cannot be re-presented here: it is refused instead. The pair
+            # (task_id, attempt) names the attempt without handing the worker its
+            # attempt_id or fence, which would let it complete a task by itself.
+            if (payload.get("task_id") != ctx.task_id
+                    or payload.get("attempt") != ctx.attempt):
+                return models.RunOutcome(
+                    "failed",
+                    error="result names task/attempt %r/%r, this attempt is %r/%r"
+                          % (payload.get("task_id"), payload.get("attempt"),
+                             ctx.task_id, ctx.attempt),
+                    kind="permanent", evidence=ev, exit_code=rc)
+        ev["spec_digest"] = payload.get("spec_digest") if isinstance(payload, dict) else None
         if not isinstance(payload, dict) or "ok" not in payload:
             return models.RunOutcome("failed", error="result file has no 'ok' field",
                                      kind="malformed_output", evidence=ev, exit_code=rc)
@@ -478,7 +508,10 @@ class ScriptedRunner(Runner):
         return ctx.outcome
 
     def finish(self, ctx, result):
-        ctx.set_outcome(models.RunOutcome("succeeded", result=result))
+        # Behave like a real worker: echo the spec digest this attempt was handed,
+        # so the orchestrator's spec-identity check sees a normal result.
+        ctx.set_outcome(models.RunOutcome("succeeded", result=result,
+                                          evidence={"spec_digest": ctx.spec_digest}))
 
     def fail(self, ctx, error="boom", kind="retryable"):
         ctx.set_outcome(models.RunOutcome("failed", error=error, kind=kind))

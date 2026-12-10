@@ -20,6 +20,14 @@ spec = json.load(open(sys.argv[1]))
 payload = spec.get("payload") or {}
 json.dump({"ok": True, "result": {"answer": "the token is " + str(payload.get("prompt"))}},
           open(spec["result_file"], "w"))
+# echo the spec version this result was produced under, the way
+# workerlib.write_result does for a real worker. The duplication is
+# deliberate: this script runs as a standalone file outside the package,
+# so importing orchestrator.workerlib would depend on the caller's path.
+if spec.get("spec_digest"):
+    _doc = json.load(open(spec["result_file"]))
+    _doc["spec_digest"] = spec["spec_digest"]
+    json.dump(_doc, open(spec["result_file"], "w"))
 """
 
 
