@@ -1,0 +1,162 @@
+"""Provider registry: which provider may be asked what, and in which order.
+
+`modelclient.FallbackChain` decides how one call spends the providers it is given:
+retries, backoff, and when to walk on. This module decides which providers it is given
+at all, and it carries the rules the provider contract states
+(`docs/p4-provider-contract.md`):
+
+- **One entry per connection boundary.** An entry is a base URL plus a key plus its
+  settings, with the models listed inside it. Two entries for the same boundary are the
+  same provider, however many model names they carry.
+- **`allowed_tasks` is two constraints.** The consumer declares the tasks it may request
+  and the provider declares the tasks it may be asked to do; routing happens only inside
+  the intersection, and neither side can widen the other.
+- **The order is explicit.** `fallback_order` names the providers in the order they may
+  be tried. A provider that is enabled but not named is never used, and nothing is
+  inferred from file order or from the order the models were listed in.
+- **An auth failure excludes a provider operationally.** A 401 or 403 takes the provider
+  out of the chain for the process, records why, and does not flip `enabled` in the
+  configuration: a person decides that, and the reason is visible.
+
+No provider is contacted here and no key is read here. An entry carries the name of the
+environment variable that holds its key, never the key itself.
+"""
+
+
+class ProviderError(Exception):
+    """The registry cannot produce a usable chain."""
+
+
+class ProviderEntry:
+    """One connection boundary, with the models reachable through it.
+
+    ``make(model)`` builds the client for one model, which keeps this module free of any
+    transport detail: a test passes a factory that returns a mock, the service passes one
+    that returns a real client.
+    """
+
+    def __init__(self, provider, *, models, make, base_url=None, key_env=None,
+                 allowed_tasks=None, enabled=True, notes=None):
+        if not provider or not isinstance(provider, str):
+            raise ProviderError("a provider entry needs a provider name")
+        models = [m for m in (models or []) if isinstance(m, str) and m.strip()]
+        if not models:
+            raise ProviderError("provider %r has no models" % provider)
+        if not callable(make):
+            raise ProviderError("provider %r needs a make(model) callable" % provider)
+        self.provider = provider
+        self.models = models
+        self.make = make
+        self.base_url = (base_url or "").strip() or None
+        self.key_env = (key_env or "").strip() or None
+        self.allowed_tasks = None if allowed_tasks is None else frozenset(allowed_tasks)
+        self.enabled = bool(enabled)
+        self.notes = notes or ""
+
+    @property
+    def boundary(self):
+        """The identity of the connection: the same base URL and key variable is one provider."""
+        return (self.provider, self.base_url or "", self.key_env or "")
+
+    def allows(self, task):
+        """Whether this provider may be asked to do `task`.
+
+        An entry that declares no `allowed_tasks` accepts any task the consumer may
+        request; the consumer's own list is applied separately by the registry, so the
+        two constraints stay independent and neither overrides the other.
+        """
+        return self.allowed_tasks is None or task in self.allowed_tasks
+
+    def client(self, model):
+        return self.make(model)
+
+    def __repr__(self):
+        return "<ProviderEntry %s %s models=%d>" % (self.provider, self.base_url or "-",
+                                                    len(self.models))
+
+
+class ProviderRegistry:
+    """The entries, the order they may be tried in, and who is currently excluded.
+
+    `excluded` is per process and never written back to the configuration: a 401 means a
+    person has to look at the key, not that the provider should be silently disabled
+    everywhere for good.
+    """
+
+    def __init__(self, entries, *, fallback_order=None, consumer_tasks=None):
+        self.entries = list(entries or [])
+        self.consumer_tasks = None if consumer_tasks is None else frozenset(consumer_tasks)
+        self.excluded = {}          # provider -> reason
+        order = list(fallback_order) if fallback_order is not None else [e.provider for e in self.entries]
+        self.fallback_order = order
+
+    # -- eligibility ---------------------------------------------------- #
+    def boundaries(self):
+        """One entry per connection boundary, first one wins, order kept."""
+        seen, out = set(), []
+        for entry in self.entries:
+            if entry.boundary in seen:
+                continue
+            seen.add(entry.boundary)
+            out.append(entry)
+        return out
+
+    def _ordered(self):
+        """Entries in `fallback_order`, then any enabled entry the order does not name is
+        left out on purpose: an enabled provider is not permission to use it."""
+        by_provider = {}
+        for entry in self.boundaries():
+            by_provider.setdefault(entry.provider, entry)
+        ordered = []
+        for name in self.fallback_order:
+            entry = by_provider.pop(name, None)
+            if entry is not None:
+                ordered.append(entry)
+        return ordered
+
+    def eligible(self, task):
+        """Entries that may serve `task`, in the declared order, with the reason each was
+        left out."""
+        if self.consumer_tasks is not None and task not in self.consumer_tasks:
+            raise ProviderError("this consumer may not request task %r (it may request %s)"
+                                % (task, ", ".join(sorted(self.consumer_tasks)) or "nothing"))
+        chosen, left_out = [], []
+        named = set(self.fallback_order)
+        for entry in self.boundaries():
+            if entry.provider not in named:
+                left_out.append((entry.provider, "not in fallback_order"))
+        for entry in self._ordered():
+            if not entry.enabled:
+                left_out.append((entry.provider, "disabled in the configuration"))
+            elif entry.provider in self.excluded:
+                left_out.append((entry.provider, "excluded: %s" % self.excluded[entry.provider]))
+            elif not entry.allows(task):
+                left_out.append((entry.provider, "its allowed_tasks does not include %r" % task))
+            else:
+                chosen.append(entry)
+        return chosen, left_out
+
+    def chain_entries(self, task):
+        """Entries shaped for `FallbackChain`, in order, one per eligible boundary."""
+        chosen, left_out = self.eligible(task)
+        if not chosen:
+            raise ProviderError("no provider may serve task %r: %s" % (
+                task, "; ".join("%s %s" % (p, why) for p, why in left_out) or "no providers configured"))
+        out = []
+        for entry in chosen:
+            for model in entry.models:
+                out.append({"provider": entry.provider, "model": model,
+                            "make": (lambda e=entry, m=model: e.client(m))})
+        return out
+
+    # -- operational exclusion ------------------------------------------ #
+    def exclude(self, provider, reason="auth rejected"):
+        """Take a provider out of the chain for this process and remember why."""
+        self.excluded[provider] = reason
+
+    def reinstate(self, provider):
+        """Put a provider back, for an operator who fixed the key."""
+        self.excluded.pop(provider, None)
+
+    def is_excluded(self, provider):
+        return provider in self.excluded
