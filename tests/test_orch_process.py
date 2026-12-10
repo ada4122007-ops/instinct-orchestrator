@@ -192,11 +192,14 @@ class TestWorkerIsolation(ProcessBase):
             self.assertTrue(self.orch.run_until_idle(timeout=30))
             out = json.loads(self.orch.core.get(t.task_id)["result"])["output"]
             self.assertNotIn("ORCH_TEST_SECRET", out["env_keys"])
+            # spec_digest is the digest of the governing spec fields, handed to the
+            # worker so its result names the spec version it ran under. It is a hash,
+            # not a secret: it carries no spec content the worker does not already hold.
             self.assertEqual(out["spec_keys"],
                              sorted(["task_id", "attempt", "worker_id", "payload",
                                      "deadline", "dir", "spec_file", "result_file",
                                      "heartbeat_file", "heartbeat_interval", "priority",
-                                     "max_result_bytes"]))
+                                     "max_result_bytes", "spec_digest"]))
             self.assertNotIn("attempt_id", out["spec_keys"])
             self.assertNotIn("fence", out["spec_keys"])
             blob = json.dumps(out)
