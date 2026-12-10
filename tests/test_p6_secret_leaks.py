@@ -13,7 +13,8 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from orchestrator import models, redact  # noqa: E402
-from orchestrator.orchestrator import Orchestrator  # noqa: E402
+from orchestrator.orchestrator import (WITHHELD_REDACTION_FAILED,  # noqa: E402
+                                      Orchestrator)
 from orchestrator.service import Service  # noqa: E402
 from tests.test_orch_lifecycle import LifecycleBase  # noqa: E402
 
@@ -150,6 +151,49 @@ class TestStoredEvidence(LifecycleBase):
         self.assertIn("failed_terminal", kinds)
         self.assertNotIn("internal_error", kinds)
         self.assertHealthy()
+
+    def test_a_scrubber_that_raises_withholds_the_content_instead_of_storing_it_raw(self):
+        # The task must carry on, but the content that could not be scrubbed must not be
+        # stored: continuing to record raw text after a failed scrub writes the very
+        # secret the scrubber exists to remove.
+        def broken(value):
+            raise RuntimeError("scrubber is broken: %s" % SECRET)
+        self.scrub_factory = broken
+        self.setUp()
+        r = self.scripted(caps=["x"])
+        tid, ctx = self.dispatch(r, requires=["x"], max_attempts=1)
+        self.crash(ctx, "worker crashed", {"stderr_tail": TRACEBACK % SECRET})
+        self.o.tick()
+        self.assertEqual(self.status_of(tid), "failed")
+        self.assertNotIn(SECRET.encode(), raw_state(self.db))     # not even in the WAL
+        rec = json.dumps(self.events(task_id=tid), default=str)
+        self.assertIn(WITHHELD_REDACTION_FAILED, rec)
+        self.assertGreaterEqual(self.o.redact_failures, 1)
+
+    def test_one_unscrubbable_value_does_not_cost_the_whole_record(self):
+        def picky(value):
+            # A real scrubber walks containers; this one refuses the one value it cannot
+            # handle, which is what the orchestrator's per-leaf fallback exists for.
+            if isinstance(value, str):
+                if SECRET in value:
+                    raise RuntimeError("cannot scrub this one")
+                return value
+            if isinstance(value, dict):
+                return {k: picky(v) for k, v in value.items()}
+            if isinstance(value, (list, tuple)):
+                return [picky(v) for v in value]
+            return value
+        self.scrub_factory = picky
+        self.setUp()
+        r = self.scripted(caps=["x"])
+        tid, ctx = self.dispatch(r, requires=["x"], max_attempts=1)
+        self.crash(ctx, "worker crashed: %s" % SECRET, {"stderr_tail": "plain tail"})
+        self.o.tick()
+        self.assertEqual(self.status_of(tid), "failed")
+        self.assertNotIn(SECRET.encode(), raw_state(self.db))
+        rec = json.dumps(self.events(task_id=tid), default=str)
+        self.assertIn("plain tail", rec)                 # the safe part survived
+        self.assertIn(WITHHELD_REDACTION_FAILED, rec)    # the unsafe part did not
 
     def test_a_successful_result_is_scrubbed_too(self):
         self.scrub_factory = scrubber(SECRET)
