@@ -487,7 +487,8 @@ class Service:
             ownership_ttl=c["ownership_ttl"],
             default_attempt_timeout=c["attempt_timeout"],
             retry_policy=RetryPolicy(base=1.0, factor=2.0, max_delay=30.0),
-            verification=VerificationEngine(timeout=30.0))
+            verification=VerificationEngine(timeout=30.0),
+            scrub=self._scrub_value)
         self.orch.start()
         worker = ModelWorker(self.client)
         for i in range(c["workers"]):
@@ -756,6 +757,19 @@ class Service:
                 "last_error": self.last_error, "error_count": self.error_count})
         except OSError:
             pass
+
+    def _scrub_value(self, value):
+        """Remove the operator's secret values from a string or a JSON-shaped value.
+
+        The orchestrator calls this on everything it stores, so a worker that dies with
+        a traceback holding a key - or a verifier whose evidence quotes one - cannot put
+        it into the durable attempt record.
+        """
+        if isinstance(value, str):
+            return _redact_mod.text(value, self.secrets)
+        if isinstance(value, (dict, list, tuple)):
+            return _redact_mod.walk(value, self.secrets)
+        return value
 
     def _note_error(self, e):
         self.error_count += 1
