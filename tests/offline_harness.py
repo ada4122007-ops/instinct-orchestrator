@@ -64,6 +64,22 @@ class Offline:
             raise NetworkBlocked("network access attempted: %s%s" % (name, args))
         return blocked
 
+    def _attach(self, exc, failures):
+        """Make a restore failure reachable from the exception the caller receives.
+
+        The exception object itself is never replaced: the detail is attached to it,
+        through ``add_note`` where the interpreter has it (3.11+) and through a
+        ``restore_failures`` attribute in every case.
+        """
+        detail = "; ".join("could not restore %s: %s" % (name, err) for name, err in failures)
+        note = getattr(exc, "add_note", None)
+        if callable(note):
+            note("offline harness: " + detail)
+        try:
+            setattr(exc, "restore_failures", list(failures))
+        except Exception:
+            pass
+
     def __enter__(self):
         if self._saved:
             raise RuntimeError("Offline harness is not re-entrant")
@@ -75,18 +91,15 @@ class Offline:
                 # Recorded only after the replacement took: an entry that refused the
                 # patch was never modified, so it must not be restored later.
                 self._saved[name] = (target, original)
-        except BaseException:
+        except BaseException as install_error:
             # A patch that fails part-way must not leave the socket module with some
             # entry points blocked and no way to lift them: put back everything that
             # was already replaced, then let the original error through unchanged.
-            # If the rollback itself fails, the original error is still the one that
-            # comes out; the unrestored entries stay recorded for a retry.
+            # A rollback that also fails travels on that same error, not instead of it.
             try:
                 self._restore()
             except NetworkNotRestored:
-                # Recorded in self.restore_failures; the install error is still the
-                # one that comes out, unchanged.
-                pass
+                self._attach(install_error, self.restore_failures)
             raise
         return self
 
@@ -118,8 +131,9 @@ class Offline:
         except NetworkNotRestored:
             if exc[1] is None:
                 raise
-            # A failing test is already on its way out: the restore failure stays
-            # recorded in self.restore_failures instead of replacing it.
+            # A failing test is already on its way out: the restore failure rides on
+            # that same exception instead of replacing it.
+            self._attach(exc[1], self.restore_failures)
         return False
 
     def __bool__(self):
