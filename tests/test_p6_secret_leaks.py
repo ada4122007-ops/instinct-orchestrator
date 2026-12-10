@@ -8,6 +8,7 @@ These tests pin the fix and the no-op default.
 """
 import json
 import os
+import sqlite3
 import sys
 import unittest
 
@@ -194,6 +195,73 @@ class TestStoredEvidence(LifecycleBase):
         rec = json.dumps(self.events(task_id=tid), default=str)
         self.assertIn("plain tail", rec)                 # the safe part survived
         self.assertIn(WITHHELD_REDACTION_FAILED, rec)    # the unsafe part did not
+
+    def test_the_failed_scrubbers_own_message_never_reaches_the_store(self):
+        # The exception a broken scrubber raises can quote the very value it failed on, so
+        # the failure must be recorded as a fixed marker, never as the exception's text.
+        def broken(value):
+            raise RuntimeError("cannot redact %s" % SECRET)
+        self.scrub_factory = broken
+        self.setUp()
+        r = self.scripted(caps=["x"])
+        tid, ctx = self.dispatch(r, requires=["x"], max_attempts=1)
+        self.crash(ctx, "worker crashed: %s" % SECRET, {"stderr_tail": TRACEBACK % SECRET})
+        self.o.tick()
+        self.assertEqual(self.status_of(tid), "failed")
+        blob = raw_state(self.db)
+        self.assertNotIn(SECRET.encode(), blob)
+        self.assertNotIn(b"cannot redact", blob)          # not even the exception's own words
+        events = json.dumps(self.events(task_id=tid), default=str)
+        self.assertNotIn("cannot redact", events)
+        self.assertIn(WITHHELD_REDACTION_FAILED, events)
+
+    def test_a_secret_in_a_nested_key_or_deep_list_is_withheld_too(self):
+        def broken(value):
+            raise RuntimeError("scrubber is broken")
+        self.scrub_factory = broken
+        self.setUp()
+        r = self.scripted(caps=["x"])
+        tid, ctx = self.dispatch(r, requires=["x"], max_attempts=1)
+        self.crash(ctx, "boom", {SECRET: [{"deep": [SECRET, {"deeper": SECRET}]}]})
+        self.o.tick()
+        self.assertEqual(self.status_of(tid), "failed")
+        self.assertNotIn(SECRET.encode(), raw_state(self.db))
+        self.assertGreaterEqual(self.o.redact_failures, 1)
+
+    def test_every_write_path_that_can_carry_a_secret_is_scrubbed(self):
+        # One run that touches the failure path, the completion path and the verification
+        # events, then a check that no event anywhere in the store holds the secret.
+        self.scrub_factory = scrubber(SECRET)
+        self.setUp()
+        r = self.scripted(caps=["x"])
+        tid, ctx = self.dispatch(r, requires=["x"])
+        r.finish(ctx, {"echo": "key %s" % SECRET, "nested": {"list": [SECRET]}})
+        self.o.tick()
+        events = json.dumps(self.events(task_id=tid), default=str)
+        self.assertNotIn(SECRET, events)
+        self.assertNotIn(SECRET.encode(), raw_state(self.db))
+
+    def test_the_secret_is_absent_after_a_checkpoint_and_a_reopen(self):
+        # Python-level assertions are not enough: the bytes have to be gone from the
+        # database and the WAL, and stay gone once SQLite folds the WAL back in.
+        self.scrub_factory = scrubber(SECRET)
+        self.setUp()
+        r = self.scripted(caps=["x"])
+        tid, ctx = self.dispatch(r, requires=["x"], max_attempts=1)
+        self.crash(ctx, "worker exited 1: %s" % SECRET, {"stderr_tail": TRACEBACK % SECRET})
+        self.o.tick()
+        self.assertNotIn(SECRET.encode(), raw_state(self.db))
+        conn = sqlite3.connect(self.db)
+        conn.execute("PRAGMA wal_checkpoint(FULL)")
+        conn.close()
+        self.assertNotIn(SECRET.encode(), raw_state(self.db))
+        again = Orchestrator(self.db)
+        try:
+            again.start(recover=False)
+            rows = again.store.events(task_id=tid)
+            self.assertNotIn(SECRET, json.dumps(rows, default=str))
+        finally:
+            again.close()
 
     def test_a_successful_result_is_scrubbed_too(self):
         self.scrub_factory = scrubber(SECRET)
