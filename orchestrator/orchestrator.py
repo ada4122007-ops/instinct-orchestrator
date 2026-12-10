@@ -49,12 +49,18 @@ from taskcore import (TaskCore, TaskError, StaleAttempt, IllegalTransition, NotF
                       ValidationError)
 from taskcore import FencingError as CoreFencingError
 
-from . import models, policy, workers
+from . import models, policy, specdigest, workers
 from .registry import WorkerRegistry, RegistryError
 from .scheduler import Scheduler
 from .store import (OrchestrationStore, StoreError, DuplicateActiveAssignment,
                     OwnershipConflict, FencingError)
 from .verification import VerificationEngine, VerificationContext
+
+
+# A spec that no longer matches the approved digest is parked this long before it is
+# considered again: long enough that a human notices the event, short enough that the
+# task is not stuck forever if the change is reverted.
+SPEC_DIGEST_PARK_SECONDS = 3600.0
 
 
 class OrchestratorError(Exception):
@@ -561,7 +567,9 @@ class Orchestrator:
             spec.created_at = row["created_at"]
             if created:
                 self.store.put_task(spec, now=now)
+                self._record_spec_digest(spec)
                 self.store.event("submitted", task_id=tid, detail={
+                    "spec_digest": spec.spec_digest,
                     "priority": spec.priority, "requires": list(spec.requires),
                     "depends_on": list(spec.depends_on),
                     "acceptance": spec.acceptance,
@@ -571,10 +579,61 @@ class Orchestrator:
             elif self.store.get_task(tid) is None:
                 # enqueue was replayed from a previous run whose metadata write was lost
                 self.store.put_task(spec, now=now)
+                self._record_spec_digest(spec)
                 self.store.event("task_adopted", task_id=tid,
                                  detail={"reason": "metadata missing on idempotent replay"})
             self._wake.set()
         return SubmitResult(tid, created, spec, row)
+
+    def _record_spec_digest(self, spec, legacy=False):
+        """Record the digest of the spec as approved.
+
+        Only the first record counts. A later call never overwrites it with the
+        digest of an edited spec, which is what makes the approved version fixed.
+
+        `legacy=True` is for a task that reached the store before spec identity
+        existed. Its digest is recorded here for the first time, so it pins the
+        version read at this moment and says nothing about the version that existed
+        earlier: there was nothing recorded to compare against. The task is
+        classified apart (spec_status) for exactly that reason, so a legacy pin is
+        never read as evidence that the spec was unchanged since submission.
+        """
+        if not spec.spec_digest:
+            spec.spec_digest = specdigest.digest(spec, spec.payload)
+        meta = self.store.get_task(spec.task_id) or {}
+        recorded = meta.get("spec_digest")
+        if not recorded:
+            if legacy:
+                if not meta.get("spec_status"):
+                    # Classify before pinning: until a digest is recorded, this
+                    # task's spec history is unverified, and that stands on its own.
+                    self.store.update_task(spec.task_id,
+                                           spec_status=specdigest.STATUS_LEGACY_UNVERIFIED)
+                self.store.update_task(spec.task_id, spec_digest=spec.spec_digest,
+                                       spec_status=specdigest.STATUS_LEGACY_PINNED)
+            else:
+                self.store.update_task(spec.task_id, spec_digest=spec.spec_digest,
+                                       spec_status=specdigest.STATUS_PINNED)
+            recorded = spec.spec_digest
+        spec.spec_digest = recorded
+        return recorded
+
+    def _spec_changed(self, task_id, spec, payload, stage, **extra):
+        """True when the spec in hand is not the spec that was approved.
+
+        A task with no recorded digest (one submitted before this check existed)
+        has nothing to compare against and is left alone.
+        """
+        recorded = (self.store.get_task(task_id) or {}).get("spec_digest")
+        if not recorded:
+            return False
+        if specdigest.matches(recorded, spec, payload):
+            return False
+        detail = {"recorded": recorded, "current": specdigest.digest(spec, payload),
+                  "stage": stage}
+        detail.update(extra)
+        self.store.event("spec_digest_mismatch", task_id=task_id, detail=detail)
+        return True
 
     def _check_dependencies(self, spec):
         """Reject submissions whose dependencies cannot ever be satisfied.
@@ -1054,6 +1113,42 @@ class Orchestrator:
     def _finish_attempt(self, a, ctx, out, now, report):
         if ctx.killed:
             return  # a killed attempt's late result never counts
+        echoed = out.evidence.get("spec_digest") if isinstance(out.evidence, dict) else None
+        recorded = (self.store.get_task(a["task_id"]) or {}).get("spec_digest")
+        # Only a claimed success can be judged against the approved spec. A failed
+        # attempt already carries its own kind, and a failure that reports no result
+        # is not a spec mismatch.
+        if out.status == "failed":
+            recorded = None
+        if recorded and not echoed and not self._compat_allows_silence(a, now):
+            # The worker did not say which spec version it ran. Silence is not a pass:
+            # after the migration window it is treated exactly like a mismatch.
+            self.store.event("spec_digest_mismatch", task_id=a["task_id"],
+                             worker_id=a["worker_id"], assignment_id=a["assignment_id"],
+                             detail={"recorded": recorded, "echoed": None, "stage": "result"})
+            self._fail_attempt(a, ctx, "spec_digest_mismatch",
+                               "result does not name the spec version it ran", now, report,
+                               evidence=out.evidence)
+            return
+        if recorded and echoed and echoed != recorded:
+            # The worker ran a different spec version than the one approved.
+            # Its result cannot be accepted under the approved terms.
+            #
+            # A worker that says nothing about its spec version is a different
+            # case, deliberately not treated as a mismatch here: many existing
+            # workers write their result without echoing the digest, and failing
+            # them would turn every one of them into a permanent failure. The
+            # event below is recorded instead, so the gap is visible. Closing it
+            # needs a compatibility plan (echo required, with a migration window),
+            # not a silent change of behaviour.
+            self.store.event("spec_digest_mismatch", task_id=a["task_id"],
+                             worker_id=a["worker_id"], assignment_id=a["assignment_id"],
+                             detail={"recorded": recorded, "echoed": echoed,
+                                     "stage": "result"})
+            self._fail_attempt(a, ctx, "spec_digest_mismatch",
+                               "result names spec %s, approved spec is %s"
+                               % (echoed, recorded), now, report, evidence=out.evidence)
+            return
         self._safe_state(a, models.EXECUTION_DONE, "execution finished",
                          outcome=out.status,
                          evidence=json.dumps(out.evidence, sort_keys=True, default=str))
@@ -1070,8 +1165,44 @@ class Orchestrator:
             return
         self._verify_and_complete(a, ctx, out, now, report, digest)
 
+    def _compat_allows_silence(self, a, now):
+        """True while a pre-cutover task may still finish without naming its spec.
+
+        The window exists so that work already in flight when spec identity shipped is
+        not failed retroactively. It is bounded by specdigest.COMPAT_UNTIL and applies
+        only to tasks created before specdigest.CUTOVER. Recorded once per task, with
+        the attempt it happened on and the instant the allowance ends, so the one
+        exception this system makes is auditable in full.
+        """
+        task_id = a["task_id"]
+        meta = self.store.get_task(task_id) or {}
+        created = meta.get("created_at")
+        if not specdigest.is_pre_cutover(created):
+            return False
+        until = specdigest.compat_until(created)
+        if now >= until:
+            return False
+        seen = self.store.events(task_id=task_id, type_="spec_digest_missing_compat")
+        if not seen:
+            self.store.event("spec_digest_missing_compat", task_id=task_id,
+                             worker_id=a.get("worker_id"),
+                             assignment_id=a.get("assignment_id"),
+                             detail={"attempt_id": a.get("attempt_id"),
+                                     "attempt": a.get("attempt"),
+                                     "digest": meta.get("spec_digest"),
+                                     "recorded_at": now,
+                                     "compat_until": until,
+                                     "compat_until_utc": specdigest.COMPAT_UNTIL_ISO,
+                                     "reason": "pre-cutover task finished without an echo"})
+        return True
+
     def _verify_and_complete(self, a, ctx, out, now, report, digest):
         spec = self._spec_for(a["task_id"])
+        if self._spec_changed(a["task_id"], spec, spec.payload, "verification"):
+            self._fail_attempt(a, ctx, "spec_digest_mismatch",
+                               "spec changed after approval; result not verified",
+                               now, report, evidence=out.evidence)
+            return
         self._safe_state(a, models.VERIFYING, "independent verification")
         self.store.event("verification_started", task_id=a["task_id"], worker_id=a["worker_id"],
                          assignment_id=a["assignment_id"],
@@ -1358,6 +1489,34 @@ class Orchestrator:
     def _start_attempt(self, spec, worker, now):
         wid = worker["worker_id"]
         aid = "as_" + uuid.uuid4().hex[:20]
+        meta = self.store.get_task(spec.task_id) or {}
+        if not meta.get("spec_digest") and specdigest.is_pre_cutover(meta.get("created_at")):
+            # A task submitted before spec identity existed: fix its version now and
+            # give it the migration window for the echo requirement. The event says
+            # what the pin is worth: the version read here, not the version that
+            # existed at submission. If an edit happened before this point there is
+            # no record of it and the pin cannot show one, so a task whose history
+            # matters needs re-approval rather than trust in this record.
+            self._record_spec_digest(spec, legacy=True)
+            self.store.event("spec_digest_legacy_backfill", task_id=spec.task_id,
+                             detail={"digest": spec.spec_digest,
+                                     "prior_digest": None,
+                                     "recorded_at": now,
+                                     "spec_status_before": specdigest.STATUS_LEGACY_UNVERIFIED,
+                                     "spec_status_after": specdigest.STATUS_LEGACY_PINNED,
+                                     "reason": "task submitted before spec identity existed; "
+                                               "the pinned version is the one read at dispatch",
+                                     "compat_until": specdigest.compat_until(
+                                         meta.get("created_at")),
+                                     "compat_until_utc": specdigest.COMPAT_UNTIL_ISO})
+        if self._spec_changed(spec.task_id, spec, spec.payload, "dispatch"):
+            # The spec changed after it was approved. Running it would execute
+            # terms nobody agreed to, so park the task instead of dispatching it.
+            self.store.update_task(spec.task_id,
+                                   backoff_until=now + SPEC_DIGEST_PARK_SECONDS,
+                                   last_failure_kind="spec_digest_mismatch",
+                                   last_failure_at=now)
+            return False
         try:
             self.store.create_assignment(aid, spec.task_id, wid, now=now)
         except DuplicateActiveAssignment:
@@ -1399,7 +1558,8 @@ class Orchestrator:
             task_id=spec.task_id, assignment_id=aid, worker_id=wid, attempt=claimed["attempt"],
             attempt_id=claimed["attempt_id"], fence=claimed["fence"], spec=spec,
             payload=claimed["payload"], workdir=workdir, started_at=now, deadline=deadline,
-            clock=self.clock, on_finish=lambda c: self._wake.set())
+            clock=self.clock, on_finish=lambda c: self._wake.set(),
+            spec_digest=spec.spec_digest)
         runner = self.registry.runner(wid)
         if runner is None:
             self._fail_attempt(self.store.get_assignment(aid), ctx, "worker_unavailable",
