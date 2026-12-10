@@ -152,7 +152,7 @@ def _extra_workers(value):
         if not isinstance(item, dict):
             raise ConfigError("%s must be an object" % where)
         unknown = sorted(set(item) - {"id", "capabilities", "command", "max_concurrency",
-                                      "env_allow", "auth_key_env", "secrets"})
+                                      "env_allow", "auth_key_env", "secrets", "limits"})
         if unknown:
             raise ConfigError("%s: unknown keys: %s" % (where, ", ".join(unknown)))
         wid = item.get("id")
@@ -174,8 +174,14 @@ def _extra_workers(value):
         key_env = item.get("auth_key_env")
         if key_env is not None and (not isinstance(key_env, str) or not key_env):
             raise ConfigError("%s.auth_key_env must be an environment variable name" % where)
+        from .workers import normalize_limits
+        try:
+            limits = normalize_limits(item.get("limits"))
+        except (TypeError, ValueError) as e:
+            raise ConfigError("%s.limits: %s" % (where, e))
         out.append({"id": wid, "capabilities": caps, "command": cmd,
                     "max_concurrency": mc, "env_allow": env, "auth_key_env": key_env,
+                    "limits": limits,
                     "secrets": _worker_secrets(item.get("secrets"), where + ".secrets")})
     return out
 
@@ -518,6 +524,8 @@ class Service:
                 kwargs["auth_key"] = key
             elif master:
                 kwargs["auth_master"] = master
+            if w.get("limits"):
+                kwargs["limits"] = w["limits"]
             if w.get("secrets"):
                 kwargs["secrets"] = w["secrets"]
                 kwargs["on_secret"] = self.learn_secret
