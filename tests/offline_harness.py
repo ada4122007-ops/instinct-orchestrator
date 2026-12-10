@@ -42,20 +42,27 @@ class Offline:
             for name in self._ENTRY_POINTS:
                 target = socket if name in ("create_connection", "getaddrinfo", "gethostbyname") else socket.socket
                 original = getattr(target, name)
-                self._saved[name] = (target, original)
                 setattr(target, name, self._blocked(name))
+                # Recorded only after the replacement took: an entry that refused the
+                # patch was never modified, so it must not be restored later.
+                self._saved[name] = (target, original)
         except BaseException:
             # A patch that fails part-way must not leave the socket module with some
             # entry points blocked and no way to lift them: put back everything that
-            # was already replaced, then let the original error through.
+            # was already replaced, then let the original error through unchanged.
             self._restore()
             raise
         return self
 
     def _restore(self):
-        for name, (target, original) in self._saved.items():
-            setattr(target, name, original)
-        self._saved = {}
+        saved, self._saved = self._saved, {}
+        for name, (target, original) in saved.items():
+            try:
+                setattr(target, name, original)
+            except BaseException:
+                # One entry that refuses to be put back must not keep the others
+                # blocked; every remaining entry is still restored.
+                continue
 
     def __exit__(self, *exc):
         self._restore()
