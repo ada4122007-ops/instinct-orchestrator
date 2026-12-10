@@ -51,7 +51,7 @@ DEFAULT_RETRIES_PER_ENTRY = 1     # retries of a single entry before the router 
 DEFAULT_BACKOFF_BASE_S = 0.5      # first computed wait; doubles per retry of the same entry
 DEFAULT_BACKOFF_MAX_S = 8.0       # ceiling for a computed wait (a provider's own window is not clipped)
 DEFAULT_QUOTA_COOLDOWN_S = 60.0   # a 429 with no window: keep this provider out of the chain this long
-DEFAULT_RETRY_AFTER_MAX_S = 120.0 # a window longer than this is treated as "not this run"
+DEFAULT_RETRY_AFTER_MAX_S = 120.0 # longest window this router will wait for; longer is skipped, never shortened
 
 
 class ModelError(Exception):
@@ -146,8 +146,9 @@ def parse_retry_after(value, *, now=None):
     Both forms RFC 9110 allows are accepted: a delta in seconds ("120", "0") and an
     HTTP-date ("Wed, 21 Oct 2026 07:28:00 GMT"). A date in the past is 0, and anything
     that is neither is None (no window was really given), so a garbled header never
-    turns into a silent wait. A value above ``DEFAULT_RETRY_AFTER_MAX_S`` is clamped to
-    that ceiling by the router rather than obeyed blindly.
+    turns into a silent wait. The value comes back exactly as the provider gave it:
+    whether the router is willing to wait that long is ``RetryPolicy.honour``'s decision,
+    and a window it will not wait for is never shortened.
     """
     if value is None:
         return None
@@ -184,6 +185,14 @@ def retry_after_from(err):
         return parse_retry_after(getter("Retry-After"))
     except Exception:
         return None
+
+
+UNHONOURABLE = object()
+"""Returned by ``RetryPolicy.honour`` for a window this router will not wait for.
+
+A declared window is never shortened and never ignored: the provider is left out of the
+chain for the window it asked for, so the router cannot re-ask it early by accident.
+"""
 
 
 class RetryPolicy:
@@ -243,12 +252,24 @@ class RetryPolicy:
         return max(0.0, min(self.max_s, wait))
 
     def honour(self, retry_after):
-        """A provider's window as a wait we are willing to take, or None to ignore it."""
+        """A provider's window as a wait we are willing to take.
+
+        ``None`` when the provider sent no window at all (the caller then uses its
+        computed backoff), the number of seconds when the window fits inside
+        ``retry_after_max_s``, and ``UNHONOURABLE`` when it does not.
+
+        An unhonourable window is not a licence to ask again sooner: retrying before the
+        window the provider declared breaks its instruction, and shortening the window is
+        the same thing with extra steps. ``MODEL_RETRY_AFTER_MAX_S=0`` therefore means
+        "this router never waits", not "ignore the window and retry at once": the caller
+        leaves the provider out for the window it asked for and falls over.
+        """
         if retry_after is None:
             return None
         seconds = max(0.0, float(retry_after))
-        if self.retry_after_max_s is not None:
-            seconds = min(seconds, self.retry_after_max_s)
+        limit = self.retry_after_max_s
+        if limit is not None and seconds > limit:
+            return UNHONOURABLE
         return seconds
 
     def wait(self, seconds, **meta):
@@ -707,7 +728,9 @@ class FallbackChain(ModelClient):
         A rate limit with a window is retried after that window. A rate limit without one
         is a quota wall: the provider is put in a cooldown and left alone rather than
         hammered. An overload, a timeout or an unreadable 200 gets the computed backoff.
-        Anything final (auth, bad request, a refusal, a missing model) is never retried.
+        A window this policy will not wait for is never shortened either: the provider is
+        left out for the window it asked for and the chain moves on. Anything final
+        (auth, bad request, a refusal, a missing model) is never retried.
         """
         policy = self.policy
         if retries >= policy.retries_per_entry:
@@ -719,8 +742,9 @@ class FallbackChain(ModelClient):
                 self._cool_down(entry, policy.quota_cooldown_s)
                 return None
             honoured = policy.honour(window)
-            if honoured is None:
-                self._cool_down(entry, policy.quota_cooldown_s)
+            if honoured is UNHONOURABLE:
+                self._cool_down(entry, max(window, policy.quota_cooldown_s))
+                return None
             return honoured
         if isinstance(err, ModelAuthError):
             return None
@@ -731,10 +755,16 @@ class FallbackChain(ModelClient):
             # A provider that sends a window with a 503 is telling us when to come back;
             # that beats our own curve, and the router never re-asks before it.
             honoured = policy.honour(window)
+            if honoured is UNHONOURABLE:
+                self._cool_down(entry, max(window, policy.quota_cooldown_s))
+                return None
             return honoured if honoured is not None else policy.backoff(retries)
         if getattr(err, "kind", None) in ("retryable", "timeout", "malformed_output",
                                           "empty_response"):
             honoured = policy.honour(window)
+            if honoured is UNHONOURABLE:
+                self._cool_down(entry, max(window, policy.quota_cooldown_s))
+                return None
             return honoured if honoured is not None else policy.backoff(retries)
         return None
 
