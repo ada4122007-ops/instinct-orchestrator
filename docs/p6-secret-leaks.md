@@ -29,9 +29,15 @@ Two properties are deliberate:
   before, so tests and embedders are unaffected. The service is where secrets are known,
   so the service is where the scrubber is attached, and a test asserts both the wired and
   the unwired behaviour.
-- **A scrubber that raises cannot fail a task.** `_clean` swallows the exception and keeps
-  the original value. Losing a task because redaction broke would be a worse outcome than
-  the leak it was trying to prevent, and the failure would be invisible.
+- **A scrubber that raises cannot fail a task, and cannot leak either.** Two rules pull in
+  opposite directions here and both are kept: losing a task because redaction broke is a
+  worse outcome than the leak it was trying to prevent, and continuing to record raw text
+  after a failed scrub stores exactly the secret the scrubber exists to remove. So the
+  task carries on and the content is withheld: `_clean` catches the exception and replaces
+  that value with `WITHHELD_REDACTION_FAILED` ("[withheld: redaction failed]"), a fixed
+  string that cannot contain the input. A container falls back to scrubbing each leaf, so
+  one unscrubbable value costs that value and not the whole record. `Orchestrator.redact_failures`
+  counts what was withheld, which is a diagnostic that carries none of the content.
 
 ## What the tests check
 
@@ -44,6 +50,10 @@ Two properties are deliberate:
   the pre-existing behaviour kept on purpose;
 - a successful result that echoes a secret: scrubbed too;
 - a scrubber that raises: the task still fails as `failed_terminal`, never `internal_error`;
+- the same, checked against the raw SQLite bytes: the withheld marker is in the record and
+  the secret is nowhere in the database or the WAL, and `redact_failures` counted it;
+- one unscrubbable value among safe ones: the safe part of the record survives and only
+  the value that could not be scrubbed is withheld;
 - the `redact` helpers themselves: a traceback string, nested dict and keys, a lookalike
   value that must not be mangled, and a value below `MIN_SECRET_LEN` that is not treated
   as a secret at all.
