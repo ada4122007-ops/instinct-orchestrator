@@ -448,13 +448,25 @@ class OrchestrationStore:
         if not fields:
             return
         governing = GOVERNING_FIELDS & set(fields)
-        if governing:
-            self._refuse_governing_edit(task_id, governing)
         fields.setdefault("updated_at", self.clock())
         q = ", ".join("%s=?" % k for k in fields)
         with self.tx():
-            self._exec("UPDATE orch_tasks SET %s WHERE task_id=?" % q,
-                       (*fields.values(), task_id))
+            if not governing:
+                self._exec("UPDATE orch_tasks SET %s WHERE task_id=?" % q,
+                           (*fields.values(), task_id))
+                return
+            # The guard is part of the write, not a read before it. A pin that landed
+            # between a separate check and this UPDATE would be overwritten while the
+            # task went on running under terms nobody approved; a single conditional
+            # UPDATE cannot be interleaved that way.
+            cur = self._exec(
+                "UPDATE orch_tasks SET %s WHERE task_id=? AND spec_digest IS NULL "
+                "AND NOT EXISTS (SELECT 1 FROM orch_assignments WHERE task_id=? AND state IN "
+                "('reserved','active','execution_done','verifying'))" % q,
+                (*fields.values(), task_id, task_id))
+            if cur.rowcount != 1:
+                # nothing was written: say which of the two conditions stopped it
+                self._refuse_governing_edit(task_id, governing)
 
     def _refuse_governing_edit(self, task_id, governing):
         """Refuse a change to the terms a task runs under, once they are fixed.
