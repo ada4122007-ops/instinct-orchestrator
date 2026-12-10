@@ -10,8 +10,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from orchestrator import github_runner as gr  # noqa: E402
 from orchestrator.agent import ModelWorker  # noqa: E402
 from orchestrator.modelclient import (FallbackChain, GeminiFallbackClient, GeminiModelClient,  # noqa: E402
-                                      MalformedModelOutput, ModelAPIError, ModelAuthError, ModelTimeout,
-                                      OpenAICompatClient, alt_provider_specs, model_label)
+                                      MalformedModelOutput, ModelAPIError, ModelAuthError, ModelForbidden,
+                                      ModelTimeout, OpenAICompatClient, alt_provider_specs, model_label)
 from orchestrator.service import build_client, build_pinned_provider_client, load_config, real_provider_available  # noqa: E402
 from tests.test_github_runner import FakeAPI, env  # noqa: E402
 
@@ -97,7 +97,7 @@ class TestOpenAICompat(unittest.TestCase):
         self.assertIn("GROQ_API_KEY", str(cm.exception))
 
     def test_error_taxonomy(self):
-        cases = [(401, ModelAuthError, "permanent"), (403, ModelAuthError, "permanent"),
+        cases = [(401, ModelAuthError, "permanent"), (403, ModelForbidden, "forbidden"),
                  # 429 is its own kind: retryable, but only after the quota floor
                  # (policy.RetryPolicy.quota_delay), never on the normal backoff curve.
                  (429, ModelAPIError, "quota"), (500, ModelAPIError, "retryable"),
@@ -212,23 +212,24 @@ class TestCrossProviderChain(unittest.TestCase):
         self.assertEqual(op.calls, [])
         self.assertEqual(ch.last_call()["provider"], "gemini")
 
-    def test_auth_error_on_first_provider_does_not_walk(self):
+    def test_auth_error_on_first_provider_walks(self):
+        # Changed on purpose (P5 review): a rejected key drops that provider, it does not
+        # end the task; the next provider is asked and the failure stays in the evidence.
         g = self.gem([401])
         o, op = client([chat(OK)])
         ch = FallbackChain([entry("gemini", "g1", g), entry("groq", "m1", o)])
-        with self.assertRaises(ModelAuthError):
-            ch.generate("p")
-        self.assertEqual(op.calls, [])
+        self.assertEqual(ch.generate("p"), OK)
+        self.assertEqual(len(op.calls), 1)
+        self.assertEqual(ch.last_call()["skipped"][0]["kind"], "permanent")
 
-    def test_auth_error_on_second_provider_after_skip_stops_there(self):
+    def test_auth_error_on_second_provider_walks_on_to_the_third(self):
         g = self.gem([503])
         o, op = client([401])
         o2, op2 = client([chat(OK)])
         ch = FallbackChain([entry("gemini", "g1", g), entry("groq", "m1", o), entry("openrouter", "m2", o2)])
-        with self.assertRaises(ModelAuthError):
-            ch.generate("p")
-        self.assertEqual(op2.calls, [])
-        self.assertEqual(len(ch.last_call()["skipped"]), 2)
+        self.assertEqual(ch.generate("p"), OK)
+        self.assertEqual(len(op2.calls), 1)
+        self.assertEqual([s["kind"] for s in ch.last_call()["skipped"]], ["retryable", "permanent"])
 
     def test_bad_request_does_not_walk(self):
         o, _ = client([(400, "{}")], json_mode=False)
@@ -391,14 +392,15 @@ class TestRunnerWithProviders(unittest.TestCase):
         self.assertIn("models used: `groq/llama-x`", body)
         self.assertIn("fallbacks: planner: `g1` skipped (retryable)", body)
 
-    def test_auth_error_through_runner_is_terminal_and_does_not_walk(self):
+    def test_auth_error_through_runner_walks_to_the_second_provider(self):
+        # Changed on purpose (P5 review): a bad key on one provider must not kill the task.
         api = FakeAPI()
         api.add(1)
         g = GeminiModelClient(model="g1", api_key="gk", opener=opener_for([401]))
         o, op = client([chat(OK)])
         self.go(api, FallbackChain([entry("gemini", "g1", g), entry("groq", "m", o)]))
-        self.assertIn("class=terminal", api.comments_by[1][0]["body"])
-        self.assertEqual(op.calls, [])
+        self.assertNotIn("class=terminal", api.comments_by[1][0]["body"])
+        self.assertEqual(len(op.calls), 1)
 
     def test_all_providers_503_is_retryable_failure(self):
         api = FakeAPI()
