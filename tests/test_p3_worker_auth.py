@@ -17,7 +17,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 from orchestrator.service import ConfigError, Service  # noqa: E402
-from orchestrator.workerlib import sign, verify  # noqa: E402
+from orchestrator.workerlib import sign, verify, write_result  # noqa: E402
 
 KEY = "k3y-for-tests-0f1e2d"
 
@@ -48,6 +48,43 @@ class MacTests(unittest.TestCase):
 
     def test_an_unsigned_document_does_not_verify(self):
         self.assertFalse(verify({"task_id": "t1"}, KEY))
+
+
+class ResultIdentityTests(unittest.TestCase):
+    """The mac covers the attempt identity too, so a signed result cannot be
+    replayed into another task or into another attempt of the same task."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="orch-ident-")
+
+    def tearDown(self):
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def doc(self, **spec):
+        path = os.path.join(self.d, "result.json")
+        write_result(dict(spec, result_file=path), {"answer": 1}, auth_key=KEY)
+        with open(path) as f:
+            return json.load(f)
+
+    def test_a_result_names_the_task_and_the_attempt_it_belongs_to(self):
+        doc = self.doc(task_id="t1", attempt=2, spec_digest="d" * 64)
+        self.assertEqual(doc["task_id"], "t1")
+        self.assertEqual(doc["attempt"], 2)
+        self.assertEqual(doc["spec_digest"], "d" * 64)
+        self.assertTrue(verify(doc, KEY))
+
+    def test_the_spec_does_not_hand_the_worker_its_attempt_id_or_fence(self):
+        """The result names (task_id, attempt); attempt_id and fence stay out of the
+        spec so a worker still cannot complete a task by itself."""
+        doc = self.doc(task_id="t1", attempt=1)
+        self.assertNotIn("attempt_id", doc)
+        self.assertNotIn("fence", doc)
+
+    def test_rebinding_a_signed_result_to_another_attempt_breaks_the_mac(self):
+        doc = self.doc(task_id="t1", attempt=1)
+        self.assertFalse(verify(dict(doc, attempt=2), KEY))
+        self.assertFalse(verify(dict(doc, task_id="t2"), KEY))
+        self.assertFalse(verify(dict(doc, spec_digest="e" * 64), KEY))
 
 
 class ServiceAuthTests(unittest.TestCase):
