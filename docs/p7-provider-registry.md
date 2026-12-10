@@ -26,6 +26,16 @@ retry and backoff policy from P5 applies unchanged: this layer selects, the chai
   layer is reviewed.
 - **No real provider is added.** The tests build every entry around a mock; nothing here
   contacts a network or reads a key.
+- **Health and capacity are declared, never assumed.** An entry carries `health`
+  (`ok` / `degraded` / `down`) and an optional `capacity` with its current `inflight`
+  count. An entry that declares nothing has unknown health, and unknown is not available:
+  it is left out with the reason "health unknown" rather than treated as usable. `None`
+  capacity means the connection declared no limit; a full connection is left out with its
+  counts in the reason. `mark_health` and `mark_inflight` update the registry without
+  rebuilding it, so a later item can feed observations in without changing this shape.
+- **An empty `allowed_tasks` allows nothing.** `None` means the provider declares no
+  restriction of its own; `[]` is a restriction to nothing and is never read as "any
+  task".
 - **The task names are not declared by the service yet.** `consumer_tasks` is a parameter
   with no default caller; the service has to say which task names it may request before
   the intersection means anything in production.
@@ -34,10 +44,13 @@ retry and backoff policy from P5 applies unchanged: this layer selects, the chai
 
 ## Tests
 
-`tests/test_p7_provider_registry.py` (18, offline): order comes from `fallback_order` and
+`tests/test_p7_provider_registry.py` (25, offline): order comes from `fallback_order` and
 not from configuration order; an enabled provider outside the order is skipped with its
 reason; the intersection filters both ways; a task the consumer may not request is refused
 outright; nothing eligible is an error that names each reason; exclusion keeps its reason
 and does not touch the entry; a chain built from the registry runs, falls back on a
 failure, and leaves an excluded provider out entirely; two entries on one boundary are one
-provider while a second base URL or key is a second boundary.
+provider while a second base URL or key is a second boundary; unknown health, a down or
+degraded provider and a full connection are each left out with their reason while a free
+one is chosen; an entry with no declared capacity is not capped; health and in-flight
+counts can be updated in place; an empty `allowed_tasks` allows nothing.
