@@ -21,4 +21,4 @@ env -i PATH=/usr/bin:/bin HOME=/tmp PYTHONDONTWRITEBYTECODE=1 \
 
 `git status --porcelain` should print nothing. The clean-clone check used the mock provider and exercised the real service, orchestrator, store, pipeline and local result paths. See [the harness limits](e2e-offline-harness.md). The full suite result is from CI, not from this separate clone.
 
-The scheduled result confirms the normal GitHub workflow completed, not that it found a task, renewed a real claim, or published an answer. It does not establish provider or host uptime, external alerting, OS isolation, or live integration with systemd, Mission Control, or the ChatGPT channel. No workflow was triggered for this check.
+The scheduled result confirms the normal GitHub workflow completed, not that it found a task, renewed a real claim, or published an answer. It does not establish provider or host uptime, external alerting, OS isolation, or live integration with systemd, Mission Control, or the ChatGPT channel. The local clean-clone test did not trigger GitHub Actions. The run linked above was triggered separately by the normal GitHub schedule.
