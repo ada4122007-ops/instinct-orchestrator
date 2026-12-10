@@ -23,8 +23,11 @@ Two implementations ship here:
                           client fails cleanly with ``ModelAuthError`` before
                           any network use. No third-party packages.
 """
+import datetime
+import email.utils
 import json
 import os
+import random
 import socket
 import threading
 import time
@@ -40,6 +43,15 @@ DEFAULT_MODEL_CHAIN = ("gemini-3.1-flash-lite", "gemini-3.5-flash-lite",
 DEFAULT_KEY_ENV = "GEMINI_API_KEY"
 DEFAULT_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 DEFAULT_TIMEOUT = 30.0
+
+# Retry and backoff defaults. Both caps are global to one generate() call, never per
+# provider: a chain of five providers must not multiply a consumer's budget by five.
+DEFAULT_MAX_ATTEMPTS = 4          # provider calls one generate() may spend, chain-wide
+DEFAULT_RETRIES_PER_ENTRY = 1     # retries of a single entry before the router moves on
+DEFAULT_BACKOFF_BASE_S = 0.5      # first computed wait; doubles per retry of the same entry
+DEFAULT_BACKOFF_MAX_S = 8.0       # ceiling for a computed wait (a provider's own window is not clipped)
+DEFAULT_QUOTA_COOLDOWN_S = 60.0   # a 429 with no window: keep this provider out of the chain this long
+DEFAULT_RETRY_AFTER_MAX_S = 120.0 # a window longer than this is treated as "not this run"
 
 
 class ModelError(Exception):
@@ -62,9 +74,15 @@ class ModelAuthError(ModelError):
 
 
 class ModelAPIError(ModelError):
-    """The provider returned an error status or could not be reached."""
+    """The provider returned an error status or could not be reached.
+
+    ``retry_after`` is the wait the provider itself asked for, in seconds, when it sent
+    one (``Retry-After`` on a 429 or a 503); otherwise None. The adapters parse it, the
+    router decides what to do with it, and nothing else has to know the header exists.
+    """
 
     status = None
+    retry_after = None
 
 
 class ModelTimeout(ModelError, TimeoutError):
@@ -77,6 +95,156 @@ class MalformedModelOutput(ModelError):
     """The provider replied, but the reply cannot be interpreted."""
 
     kind = "malformed_output"
+
+
+def parse_retry_after(value, *, now=None):
+    """A provider's ``Retry-After`` header -> seconds to wait, or None when unusable.
+
+    Both forms RFC 9110 allows are accepted: a delta in seconds ("120", "0") and an
+    HTTP-date ("Wed, 21 Oct 2026 07:28:00 GMT"). A date in the past is 0, and anything
+    that is neither is None (no window was really given), so a garbled header never
+    turns into a silent wait. A value above ``DEFAULT_RETRY_AFTER_MAX_S`` is clamped to
+    that ceiling by the router rather than obeyed blindly.
+    """
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        seconds = float(text)
+    except ValueError:
+        seconds = None
+    if seconds is not None:
+        if seconds != seconds or seconds in (float("inf"), float("-inf")):
+            return None
+        return max(0.0, seconds)
+    try:
+        when = email.utils.parsedate_to_datetime(text)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if when is None:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=datetime.timezone.utc)
+    base = datetime.datetime.now(datetime.timezone.utc) if now is None else now
+    return max(0.0, (when - base).total_seconds())
+
+
+def retry_after_from(err):
+    """The parsed ``Retry-After`` of an HTTP error object, or None."""
+    headers = getattr(err, "headers", None)
+    getter = getattr(headers, "get", None)
+    if not callable(getter):
+        return None
+    try:
+        return parse_retry_after(getter("Retry-After"))
+    except Exception:
+        return None
+
+
+class RetryPolicy:
+    """How one ``generate()`` spends provider calls and waits.
+
+    Two caps, both global to the call: ``max_attempts`` counts every provider call in
+    the chain, and ``max_elapsed_s`` bounds the whole call, so a longer chain does not
+    buy more time. A provider's own ``Retry-After`` wins over the computed backoff, and
+    no wait is taken that would land past the consumer's deadline: a window longer than
+    the caller can afford is not ours to wait for, so the router falls back instead of
+    stalling a task that has somewhere else to go.
+
+    ``sleep`` and ``clock`` are injected so tests never wait and never race a real clock.
+    Every wait actually taken is recorded in ``waits`` for the task evidence.
+    """
+
+    def __init__(self, *, max_attempts=DEFAULT_MAX_ATTEMPTS, retries_per_entry=DEFAULT_RETRIES_PER_ENTRY,
+                 base_s=DEFAULT_BACKOFF_BASE_S, max_s=DEFAULT_BACKOFF_MAX_S, max_elapsed_s=None,
+                 quota_cooldown_s=DEFAULT_QUOTA_COOLDOWN_S, retry_after_max_s=DEFAULT_RETRY_AFTER_MAX_S,
+                 jitter=0.0, sleep=None, clock=None):
+        self.max_attempts = None if max_attempts is None else max(1, int(max_attempts))
+        self.retries_per_entry = max(0, int(retries_per_entry))
+        self.base_s = max(0.0, float(base_s))
+        self.max_s = max(0.0, float(max_s))
+        self.max_elapsed_s = None if max_elapsed_s is None else max(0.1, float(max_elapsed_s))
+        self.quota_cooldown_s = max(0.0, float(quota_cooldown_s))
+        self.retry_after_max_s = None if retry_after_max_s is None else max(0.0, float(retry_after_max_s))
+        self.jitter = min(1.0, max(0.0, float(jitter)))
+        self.waits = []
+        self._sleep = sleep or time.sleep
+        self._clock = clock or time.monotonic
+        self._random = random.Random(0)
+
+    @classmethod
+    def disabled(cls):
+        """No retries and no waits: one call per entry, exactly the pre-policy behaviour.
+
+        This is the default for a bare ``FallbackChain`` so that mocks, tests and every
+        existing caller keep their behaviour byte for byte; a production chain gets the
+        real policy from ``build_client``. There is no attempt cap here because the cap
+        exists to bound retries, and with no retries the chain still gives every entry
+        exactly one call, as it always did.
+        """
+        return cls(max_attempts=None, retries_per_entry=0, base_s=0.0, max_s=0.0,
+                   quota_cooldown_s=0.0, retry_after_max_s=0.0)
+
+    def now(self):
+        return self._clock()
+
+    def backoff(self, retry_index):
+        """Computed wait before retry number ``retry_index`` (0-based), capped at ``max_s``."""
+        if self.base_s <= 0.0:
+            return 0.0
+        wait = self.base_s * (2 ** max(0, int(retry_index)))
+        if self.jitter:
+            wait = wait * (1.0 + self.jitter * (self._random.random() - 0.5))
+        return max(0.0, min(self.max_s, wait))
+
+    def honour(self, retry_after):
+        """A provider's window as a wait we are willing to take, or None to ignore it."""
+        if retry_after is None:
+            return None
+        seconds = max(0.0, float(retry_after))
+        if self.retry_after_max_s is not None:
+            seconds = min(seconds, self.retry_after_max_s)
+        return seconds
+
+    def wait(self, seconds, **meta):
+        """Take one wait, recording it. A zero wait is recorded but not slept."""
+        seconds = max(0.0, float(seconds))
+        entry = dict(meta)
+        entry["seconds"] = round(seconds, 3)
+        self.waits.append(entry)
+        if seconds > 0.0:
+            self._sleep(seconds)
+        return seconds
+
+
+def _env_number(environ, name, cast, default):
+    raw = (environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return cast(raw)
+    except (TypeError, ValueError):
+        return default
+
+
+def retry_policy_from(environ):
+    """The production retry policy, tunable from the environment without a code change.
+
+    Every knob is optional and a value that does not parse falls back to the default, so a
+    typo in one variable cannot leave a chain with no cap at all. A zero ``max_elapsed_s``
+    is not accepted: an unbounded call is what this policy exists to prevent.
+    """
+    return RetryPolicy(
+        max_attempts=_env_number(environ, "MODEL_MAX_ATTEMPTS", int, DEFAULT_MAX_ATTEMPTS),
+        retries_per_entry=_env_number(environ, "MODEL_RETRIES_PER_ENTRY", int, DEFAULT_RETRIES_PER_ENTRY),
+        base_s=_env_number(environ, "MODEL_BACKOFF_BASE_S", float, DEFAULT_BACKOFF_BASE_S),
+        max_s=_env_number(environ, "MODEL_BACKOFF_MAX_S", float, DEFAULT_BACKOFF_MAX_S),
+        max_elapsed_s=_env_number(environ, "MODEL_MAX_ELAPSED_S", float, None),
+        quota_cooldown_s=_env_number(environ, "MODEL_QUOTA_COOLDOWN_S", float, DEFAULT_QUOTA_COOLDOWN_S),
+        retry_after_max_s=_env_number(environ, "MODEL_RETRY_AFTER_MAX_S", float, DEFAULT_RETRY_AFTER_MAX_S),
+    )
 
 
 class ModelClient:
@@ -208,6 +376,7 @@ class GeminiModelClient(ModelClient):
         except Exception:
             detail = ""
         code = err.code
+        window = retry_after_from(err)
         if code in (401, 403):
             return ModelAuthError(
                 "Gemini rejected the API key from %s (HTTP %d): %s"
@@ -215,10 +384,12 @@ class GeminiModelClient(ModelClient):
         if code == 429:
             e = ModelAPIError("Gemini API error (HTTP %d, quota): %s" % (code, detail), kind="quota")
             e.status = code
+            e.retry_after = window
             return e
         if code >= 500:
             e = ModelAPIError("Gemini API error (HTTP %d, retryable): %s" % (code, detail))
             e.status = code
+            e.retry_after = window
             return e
         e = ModelAPIError("Gemini API error (HTTP %d, permanent): %s" % (code, detail),
                           kind="permanent")
@@ -371,7 +542,7 @@ class OpenAICompatClient(ModelClient):
             raise ModelAPIError("%s call failed at the transport level: %s" % (self.provider, self._scrub(repr(e), key)))
         return self._extract_text(raw, key)
 
-    def _classify(self, code, detail, key):
+    def _classify(self, code, detail, key, retry_after=None):
         detail = self._scrub(detail, key)[:500]
         if code in (401, 403):
             e = ModelAuthError("%s rejected the API key (HTTP %d): %s" % (self.provider, code, detail))
@@ -384,6 +555,8 @@ class OpenAICompatClient(ModelClient):
             e = ModelAPIError("%s API error (HTTP %d, permanent): %s" % (self.provider, code, detail),
                               kind="permanent")
         e.status = code
+        if retry_after is not None:
+            e.retry_after = retry_after
         return e
 
     def _http_error(self, err, key):
@@ -391,7 +564,7 @@ class OpenAICompatClient(ModelClient):
             detail = err.read().decode("utf-8", "replace")
         except Exception:
             detail = ""
-        return self._classify(err.code, detail, key)
+        return self._classify(err.code, detail, key, retry_after=retry_after_from(err))
 
     def _extract_text(self, raw, key):
         try:
@@ -423,15 +596,22 @@ class FallbackChain(ModelClient):
 
     name = "chain"
 
-    def __init__(self, entries):
-        """entries: list of dicts {provider, model, make} where make() returns a ModelClient."""
+    def __init__(self, entries, policy=None):
+        """entries: list of dicts {provider, model, make} where make() returns a ModelClient.
+
+        ``policy`` is a RetryPolicy. Left out, the chain behaves exactly as it did before
+        retries existed (one call per entry, no waits), which is what mocks and every
+        existing caller get; a production chain is given the real policy by build_client.
+        """
         self.entries = list(entries)
         if not self.entries:
             raise ValueError("a fallback chain needs at least one model")
         self.models = [e["model"] for e in self.entries]
         self.model = self.models[0]
+        self.policy = policy if policy is not None else RetryPolicy.disabled()
         self._clients = {}
         self._dead = set()          # entries the API said do not exist (404): not retried this process
+        self._cooling = {}          # provider -> monotonic time it may be used again (quota with no window)
         self._tl = threading.local()
         self.skipped_providers = []  # filled by build_client: providers left out (no key, no models)
 
@@ -448,39 +628,121 @@ class FallbackChain(ModelClient):
             c = self._clients[self._id(e)] = e["make"]()
         return c
 
+    def cooling_down(self, entry):
+        """Seconds left before this provider may be used again, or 0.0 when it is free."""
+        until = self._cooling.get(entry["provider"])
+        if until is None:
+            return 0.0
+        left = until - self.policy.now()
+        if left <= 0.0:
+            self._cooling.pop(entry["provider"], None)
+            return 0.0
+        return left
+
+    def _cool_down(self, entry, seconds):
+        if seconds and seconds > 0.0:
+            self._cooling[entry["provider"]] = self.policy.now() + float(seconds)
+
+    def _retry_delay(self, entry, err, retries):
+        """Seconds to wait before retrying this same entry, or None to move on.
+
+        A rate limit with a window is retried after that window. A rate limit without one
+        is a quota wall: the provider is put in a cooldown and left alone rather than
+        hammered. An overload, a timeout or an unreadable 200 gets the computed backoff.
+        Anything final (auth, bad request, a refusal, a missing model) is never retried.
+        """
+        policy = self.policy
+        if retries >= policy.retries_per_entry:
+            return None
+        status = getattr(err, "status", None)
+        if status == 429:
+            window = getattr(err, "retry_after", None)
+            if window is None:
+                self._cool_down(entry, policy.quota_cooldown_s)
+                return None
+            honoured = policy.honour(window)
+            if honoured is None:
+                self._cool_down(entry, policy.quota_cooldown_s)
+            return honoured
+        if not _walkable(err):
+            return None
+        if status is not None and status >= 500:
+            return policy.backoff(retries)
+        if getattr(err, "kind", None) in ("retryable", "timeout", "malformed_output"):
+            return policy.backoff(retries)
+        return None
+
+    @staticmethod
+    def _fits(delay, deadline, now):
+        """A wait is only taken when it still lands inside the caller's deadline."""
+        if deadline is None:
+            return True
+        return now + max(0.0, delay) <= deadline
+
     def generate(self, prompt, *, timeout=None):
-        started = time.monotonic()
+        policy = self.policy
+        started = policy.now()
         total = None if timeout is None else max(0.1, float(timeout))
+        if policy.max_elapsed_s is not None:
+            total = policy.max_elapsed_s if total is None else min(total, policy.max_elapsed_s)
+        deadline = None if total is None else started + total
+        attempts = 0
         skipped, errors = [], []
         live = [e for e in self.entries if self._id(e) not in self._dead] or list(self.entries)
         n = len(live)
         for i, e in enumerate(live):
-            budget = None
-            if total is not None:
-                remaining = max(0.1, total - (time.monotonic() - started))
-                # leave time for the rest of the chain: every entry but the last gets half
-                budget = remaining if i == n - 1 else max(0.1, remaining * 0.5)
             label = model_label(e["provider"], e["model"])
-            try:
-                text = self._client(e).generate(prompt, timeout=budget)
-            except ModelError as err:
-                errors.append((label, err))
-                if getattr(err, "status", None) == 404:
-                    self._dead.add(self._id(e))
-                skipped.append({"provider": e["provider"], "model": e["model"], "kind": err.kind,
-                                "error": str(err)[:160].replace("\n", " ")})
-                if not _walkable(err):
-                    self._tl.info = {"model": None, "provider": None, "skipped": skipped}
-                    raise
+            cooling = self.cooling_down(e)
+            if cooling:
+                skipped.append({"provider": e["provider"], "model": e["model"],
+                                "kind": "quota_cooldown",
+                                "error": "provider cooling down for another %.1fs after a quota error"
+                                         % cooling})
                 continue
-            self._tl.info = {"model": e["model"], "provider": e["provider"], "skipped": skipped}
-            return text
-        self._tl.info = {"model": None, "provider": None, "skipped": skipped}
-        all404 = all(getattr(err, "status", None) == 404 for _, err in errors)
+            retries, waited = 0, 0.0
+            while True:
+                if policy.max_attempts is not None and attempts >= policy.max_attempts:
+                    skipped.append({"provider": e["provider"], "model": e["model"],
+                                    "kind": "attempt_cap",
+                                    "error": "the call used its %d provider attempt(s) before this entry"
+                                             % policy.max_attempts,
+                                    "retries": retries, "waited_s": round(waited, 3)})
+                    break
+                budget = None
+                if total is not None:
+                    remaining = max(0.1, deadline - policy.now())
+                    # leave time for the rest of the chain: every entry but the last gets half
+                    budget = remaining if i == n - 1 else max(0.1, remaining * 0.5)
+                attempts += 1
+                try:
+                    text = self._client(e).generate(prompt, timeout=budget)
+                except ModelError as err:
+                    errors.append((label, err))
+                    if getattr(err, "status", None) == 404:
+                        self._dead.add(self._id(e))
+                    delay = self._retry_delay(e, err, retries)
+                    if delay is not None and self._fits(delay, deadline, policy.now()):
+                        policy.wait(delay, provider=e["provider"], model=e["model"],
+                                    kind=getattr(err, "kind", None), attempt=attempts)
+                        waited += delay
+                        retries += 1
+                        continue
+                    skipped.append({"provider": e["provider"], "model": e["model"], "kind": err.kind,
+                                    "error": str(err)[:160].replace("\n", " "),
+                                    "retries": retries, "waited_s": round(waited, 3)})
+                    if not _walkable(err):
+                        self._tl.info = {"model": None, "provider": None, "skipped": skipped,
+                                         "attempts": attempts}
+                        raise
+                    break
+                self._tl.info = {"model": e["model"], "provider": e["provider"], "skipped": skipped,
+                                 "attempts": attempts, "retries": retries, "waited_s": round(waited, 3)}
+                return text
+        self._tl.info = {"model": None, "provider": None, "skipped": skipped, "attempts": attempts}
+        all404 = bool(errors) and all(getattr(err, "status", None) == 404 for _, err in errors)
         kind = "permanent" if all404 else "retryable"
-        raise ModelAPIError("all %d model(s) failed: %s" % (
-            len(errors), "; ".join("%s: %s" % (m, str(err)[:100].replace("\n", " ")) for m, err in errors)),
-            kind=kind)
+        detail = "; ".join("%s: %s" % (m, str(err)[:100].replace("\n", " ")) for m, err in errors)
+        raise ModelAPIError("all %d model(s) failed: %s" % (len(errors), detail), kind=kind)
 
 
 class GeminiFallbackClient(FallbackChain):
@@ -488,12 +750,13 @@ class GeminiFallbackClient(FallbackChain):
 
     name = "gemini"
 
-    def __init__(self, models, *, client_factory=None, **kw):
+    def __init__(self, models, *, client_factory=None, policy=None, **kw):
         names = list(models)
         if not names:
             raise ValueError("GeminiFallbackClient needs at least one model name")
         factory = client_factory or (lambda m: GeminiModelClient(model=m, **kw))
-        super().__init__([{"provider": "gemini", "model": m, "make": (lambda m=m: factory(m))} for m in names])
+        super().__init__([{"provider": "gemini", "model": m, "make": (lambda m=m: factory(m))} for m in names],
+                         policy=policy)
 
 
 # Presets so "groq" or "openrouter" in EXTRA_PROVIDERS needs only a key and a model list.
