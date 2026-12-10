@@ -50,13 +50,39 @@ class TestEntries(unittest.TestCase):
 class TestTheThreeCasesAreDistinct(unittest.TestCase):
     """More models, more credentials and more endpoints are three different things."""
 
-    def test_more_models_on_one_endpoint_is_still_one_boundary(self):
+    def test_one_connection_is_one_entry_and_its_models_live_inside_it(self):
+        a = entry("p", models=["m1", "m2", "m3"], key_env="P_KEY")
+        reg = ProviderRegistry([a], fallback_order=["p"])
+        self.assertEqual(len(reg.boundaries()), 1)
+        self.assertEqual([e["model"] for e in reg.chain_entries("t")], ["m1", "m2", "m3"])
+
+    def test_the_same_connection_listed_twice_with_the_same_settings_collapses(self):
         a = entry("p", models=["m1"], key_env="P_KEY")
-        b = entry("p", models=["m2", "m3"], key_env="P_KEY")
+        b = entry("p", models=["m1"], key_env="P_KEY")
         reg = ProviderRegistry([a, b], fallback_order=["p"])
         self.assertEqual(len(reg.boundaries()), 1)
-        # the first entry wins, so its models are the ones in the chain
-        self.assertEqual([e["model"] for e in reg.chain_entries("t")], ["m1"])
+
+    def test_two_entries_on_one_connection_that_disagree_are_refused(self):
+        # Silently keeping the first would drop the second entry's models or task list.
+        a = entry("p", models=["m1"], key_env="P_KEY")
+        b = entry("p", models=["m2"], key_env="P_KEY")
+        reg = ProviderRegistry([a, b], fallback_order=["p"])
+        with self.assertRaises(ProviderError) as ctx:
+            reg.boundaries()
+        self.assertIn("disagree", str(ctx.exception))
+        self.assertIn("p", str(ctx.exception))
+
+    def test_health_updates_one_connection_not_its_sibling(self):
+        a = entry("p", key_env="P_KEY_1")
+        b = entry("p", key_env="P_KEY_2")
+        reg = ProviderRegistry([a, b], fallback_order=["p"])
+        reg.mark_health(a, "down")
+        self.assertEqual(a.health, "down")
+        self.assertEqual(b.health, "ok")
+        chosen, _ = reg.eligible("t")
+        self.assertEqual([e.key_env for e in chosen], ["P_KEY_2"])
+        reg.mark_health("p", "ok")            # the explicit bulk form
+        self.assertEqual((a.health, b.health), ("ok", "ok"))
 
     def test_a_second_credential_on_one_endpoint_is_a_second_boundary(self):
         # Deliberately not merged: a second key is a second connection, with its own
@@ -242,12 +268,12 @@ class TestExclusion(unittest.TestCase):
 class TestBoundaries(unittest.TestCase):
     def test_two_entries_for_one_boundary_are_one_provider(self):
         a1 = entry("a", models=["m1"])
-        a2 = ProviderEntry("a", models=["m2"], make=lambda m: mock(),
+        a2 = ProviderEntry("a", models=["m1"], make=lambda m: mock(), health="ok",
                            base_url=a1.base_url, key_env=a1.key_env)
         reg = ProviderRegistry([a1, a2], fallback_order=["a"])
         chosen, _ = reg.eligible("t")
         self.assertEqual(len(chosen), 1)                 # one boundary
-        self.assertEqual(len(reg.chain_entries("t")), 1)  # one model, from the first entry
+        self.assertEqual(len(reg.chain_entries("t")), 1)  # one model, listed once
 
     def test_a_second_key_or_url_is_a_second_boundary(self):
         a1 = entry("a", models=["m1"])
