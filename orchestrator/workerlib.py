@@ -120,8 +120,27 @@ def write_result(spec, result, auth_key=None):
     _atomic_write(spec["result_file"], doc)
 
 
-def write_error(spec, error, kind="retryable"):
-    _atomic_write(spec["result_file"], {"ok": False, "error": str(error), "kind": kind})
+def write_error(spec, error, kind="retryable", auth_key=None):
+    """Report a failure in the same signed envelope a result uses.
+
+    A worker that reports its own failure is still the worker that ran the attempt, so
+    the failure carries the same identity fields and the same mac. Without that, the
+    reader sees an unsigned document from a signed worker, refuses it as a mac
+    mismatch, and the real error and its kind are lost - a retryable worker error would
+    be recorded as a permanent one.
+    """
+    doc = {"ok": False, "error": str(error), "kind": kind}
+    if spec.get("task_id"):
+        doc["task_id"] = spec["task_id"]
+    if spec.get("attempt") is not None:
+        doc["attempt"] = spec["attempt"]
+    if spec.get("worker_id"):
+        doc["worker_id"] = spec["worker_id"]
+    if spec.get("spec_digest"):
+        doc["spec_digest"] = spec["spec_digest"]
+    if auth_key:
+        doc = sign(doc, auth_key)
+    _atomic_write(spec["result_file"], doc)
 
 
 def heartbeat(spec):
@@ -203,7 +222,7 @@ def main(fn, argv=None, auth_key=None):
         result = fn(spec.get("payload"), spec)
     except BaseException as e:  # noqa: BLE001 - report, do not crash silently
         kind = getattr(e, "kind", None) or _classify(e)
-        write_error(spec, repr(e), kind)
+        write_error(spec, repr(e), kind, auth_key=auth_key)
         return 1
     finally:
         hb.stop()
@@ -212,7 +231,8 @@ def main(fn, argv=None, auth_key=None):
         # which would silently turn objects into their repr strings
         blob = json.dumps(result, sort_keys=True, allow_nan=False)
     except (TypeError, ValueError) as e:
-        write_error(spec, "result is not JSON-serialisable: %r" % (e,), kind="malformed_output")
+        write_error(spec, "result is not JSON-serialisable: %r" % (e,), kind="malformed_output",
+                    auth_key=auth_key)
         return 1
     limit = spec.get("max_result_bytes")
     try:
@@ -221,7 +241,7 @@ def main(fn, argv=None, auth_key=None):
         limit = MAX_RESULT_BYTES
     if limit > 0 and len(blob) > limit:
         write_error(spec, "result of %d bytes exceeds limit %d" % (len(blob), limit),
-                    kind="malformed_output")
+                    kind="malformed_output", auth_key=auth_key)
         return 1
     write_result(spec, result, auth_key=auth_key)
     return 0
