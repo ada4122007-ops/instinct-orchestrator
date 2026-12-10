@@ -487,7 +487,8 @@ class Service:
             ownership_ttl=c["ownership_ttl"],
             default_attempt_timeout=c["attempt_timeout"],
             retry_policy=RetryPolicy(base=1.0, factor=2.0, max_delay=30.0),
-            verification=VerificationEngine(timeout=30.0))
+            verification=VerificationEngine(timeout=30.0),
+            secret_provider=lambda: self.secrets)
         self.orch.start()
         worker = ModelWorker(self.client)
         for i in range(c["workers"]):
