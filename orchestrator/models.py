@@ -58,6 +58,9 @@ RETRYABLE_KINDS = frozenset({
 PERMANENT_KINDS = frozenset({
     "permanent", "invalid_input", "dependency_failed", "deadline_exceeded",
     "cancelled", "verification_terminal", "retry_exhausted",
+    # A spec that changed between approval and execution is not a transient
+    # failure: retrying would execute the changed spec again. See specdigest.
+    "spec_digest_mismatch",
 })
 FAILURE_KINDS = RETRYABLE_KINDS | PERMANENT_KINDS
 
@@ -123,12 +126,13 @@ class TaskSpec:
     __slots__ = ("task_id", "payload", "priority", "requires", "depends_on", "acceptance",
                  "deadline", "attempt_timeout", "heartbeat_timeout", "progress_timeout",
                  "max_attempts", "on_verification_failure", "max_verification_failures",
-                 "idem_key", "created_at", "meta")
+                 "idem_key", "created_at", "meta", "spec_digest")
 
     def __init__(self, payload, *, task_id=None, priority=0, requires=(), depends_on=(),
                  acceptance=None, deadline=None, attempt_timeout=None, heartbeat_timeout=None,
                  progress_timeout=None, max_attempts=3, on_verification_failure="retry",
-                 max_verification_failures=None, idem_key=None, created_at=0.0, meta=None):
+                 max_verification_failures=None, idem_key=None, created_at=0.0, meta=None,
+                 spec_digest=None):
         self.task_id = None if task_id is None else _check_id("task_id", task_id)
         self.payload = _jsonable("payload", payload)
         if isinstance(priority, bool) or not isinstance(priority, int) \
@@ -167,6 +171,8 @@ class TaskSpec:
         self.idem_key = None if idem_key is None else _check_id("idem_key", idem_key, 255)
         self.created_at = float(created_at or 0.0)
         self.meta = _jsonable("meta", meta or {})
+        # Set by the orchestrator when it approves a spec (see specdigest).
+        self.spec_digest = spec_digest
 
     # -- helpers -------------------------------------------------------
     def effective_priority(self, now, aging_interval=0.0, aging_step=1, max_aging=50):
@@ -192,6 +198,7 @@ class TaskSpec:
             "on_verification_failure": self.on_verification_failure,
             "max_verification_failures": self.max_verification_failures,
             "idem_key": self.idem_key,
+            "spec_digest": self.spec_digest,
             "created_at": self.created_at or now,
             "updated_at": now,
         }
@@ -215,6 +222,10 @@ class TaskSpec:
         s.idem_key = row["idem_key"]
         s.created_at = float(row["created_at"])
         s.meta = {}
+        try:
+            s.spec_digest = row["spec_digest"]
+        except (KeyError, IndexError):
+            s.spec_digest = None
         return s
 
     def __repr__(self):
