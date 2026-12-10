@@ -285,6 +285,57 @@ class HarnessSelfTest(unittest.TestCase):
         self.assertEqual(harness._saved, {})
         self.assertEqual(stubborn.connect, "original")
 
+    def test_a_failed_install_whose_rollback_also_fails_keeps_both_facts(self):
+        # The install error is what comes out, and the entry that could not be put
+        # back is still recorded: neither fact is lost.
+        boom = OSError("attribute is read-only")
+        state = {"phase": "install"}
+
+        class Hostile:
+            def __init__(self):
+                object.__setattr__(self, "connect", original_connect)
+                object.__setattr__(self, "connect_ex", original_connect_ex)
+
+            def __setattr__(self, name, value):
+                if state["phase"] == "install" and name == "connect_ex":
+                    state["phase"] = "rollback"
+                    raise boom
+                if state["phase"] == "rollback" and name == "connect":
+                    raise OSError("rollback refused")
+                object.__setattr__(self, name, value)
+
+        original_socket = socket.socket
+        original_connect = socket.socket.connect
+        original_connect_ex = socket.socket.connect_ex
+        socket.socket = Hostile()
+        try:
+            harness = Offline()
+            with self.assertRaises(OSError) as caught:
+                harness.__enter__()
+            self.assertIs(caught.exception, boom)
+            self.assertIn("connect", harness._saved,
+                          "the entry the rollback could not restore was dropped")
+            self.assertEqual([n for n, _ in harness.restore_failures], ["connect"])
+        finally:
+            socket.socket = original_socket
+
+    def test_a_body_failure_and_a_restore_failure_are_both_kept(self):
+        # A test that fails and a restore that fails must not hide each other.
+        body_error = ValueError("the test failed")
+
+        class RefusesRestore:
+            def __setattr__(self, name, value):
+                raise OSError("cannot put this one back")
+
+        harness = Offline()
+        with self.assertRaises(ValueError) as caught:
+            with harness:
+                harness._saved = {"connect": (RefusesRestore(), "original")}
+                raise body_error
+        self.assertIs(caught.exception, body_error)
+        self.assertEqual([n for n, _ in harness.restore_failures], ["connect"])
+        self.assertIn("connect", harness._saved)
+
     def test_the_guard_records_nothing_for_pure_computation(self):
         with Offline() as net:
             sum(range(100))
