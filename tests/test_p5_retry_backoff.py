@@ -8,10 +8,12 @@ import unittest
 import urllib.error
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from orchestrator.modelclient import (DEFAULT_MAX_ATTEMPTS, FallbackChain, GeminiModelClient,  # noqa: E402
-                                      MalformedModelOutput, ModelAPIError, ModelAuthError,
-                                      OpenAICompatClient, RetryPolicy, parse_retry_after,
-                                      retry_after_from, retry_policy_from)
+from orchestrator.modelclient import (DEFAULT_MAX_ATTEMPTS, ContentRefusal, EmptyModelResponse,  # noqa: E402
+                                      FallbackChain, GeminiModelClient, InvalidModelOutputSchema,
+                                      MalformedModelOutput, MockModelClient, ModelAPIError,
+                                      ModelAuthError, ModelForbidden, OpenAICompatClient,
+                                      RetryPolicy, parse_retry_after, retry_after_from,
+                                      retry_policy_from)
 from orchestrator.service import build_client, load_config  # noqa: E402
 from tests.test_stage9 import (ENV_BASE, KEY, OK, Resp, chat, client, entry,  # noqa: E402
                                http_error)
@@ -241,6 +243,98 @@ class TestGlobalCaps(unittest.TestCase):
         self.assertEqual(len(g._opener.calls), 1)
         self.assertEqual(ch.policy.waits, [])
         self.assertEqual(ch.last_call()["attempts"], 2)
+
+
+def scripted_client(*script):
+    return MockModelClient(*script)
+
+
+def mock_entry(provider, *script):
+    return {"provider": provider, "model": "m", "make": (lambda s=script: scripted_client(*s))}
+
+
+class TestClassificationAndFailover(unittest.TestCase):
+    """The contract's four final-ish classes each get their own decision, and 401 walks.
+
+    A rejected key is one provider's problem: the provider is dropped, the chain
+    continues, and a chain of nothing but rejected keys ends as a configuration error
+    that names each provider rather than a generic failure.
+    """
+
+    def chain(self, *entries, **kw):
+        clk = Clock()
+        return FallbackChain(list(entries), policy=clk.policy(**kw)), clk
+
+    def test_a_401_is_not_retried_and_the_chain_continues(self):
+        ch, clk = self.chain(mock_entry("a", ModelAuthError("bad key")), mock_entry("b", OK),
+                             max_attempts=4)
+        self.assertEqual(ch.generate("p", timeout=60), OK)
+        self.assertEqual(clk.slept, [])                     # never retried
+        self.assertEqual(ch.last_call()["provider"], "b")
+        self.assertEqual(ch.last_call()["skipped"][0]["kind"], "permanent")
+
+    def test_a_chain_of_rejected_keys_is_one_configuration_error_naming_each(self):
+        ch, _ = self.chain(mock_entry("a", ModelAuthError("bad key a")),
+                           mock_entry("b", ModelAuthError("bad key b")), max_attempts=4)
+        with self.assertRaises(ModelAuthError) as cm:
+            ch.generate("p", timeout=60)
+        text = str(cm.exception)
+        self.assertIn("every provider rejected its credentials", text)
+        self.assertIn("a/m", text)
+        self.assertIn("b/m", text)
+
+    def test_a_403_is_not_retried_but_does_fail_over(self):
+        ch, clk = self.chain(mock_entry("a", ModelForbidden("403 on a")), mock_entry("b", OK),
+                             max_attempts=4)
+        self.assertEqual(ch.generate("p", timeout=60), OK)
+        self.assertEqual(clk.slept, [])
+        self.assertEqual(ch.last_call()["provider"], "b")
+        self.assertEqual(ch.last_call()["skipped"][0]["kind"], "forbidden")
+
+    def test_a_400_is_final_for_the_request(self):
+        ch, clk = self.chain(mock_entry("a", ModelAPIError("400", kind="permanent")),
+                             mock_entry("b", OK), max_attempts=4)
+        with self.assertRaises(ModelAPIError):
+            ch.generate("p", timeout=60)
+        self.assertEqual(clk.slept, [])
+        self.assertEqual(len(ch.entries), 2)
+        self.assertEqual(len(ch.last_call()["skipped"]), 1)   # b was never asked
+
+    def test_a_content_refusal_is_never_routed_to_another_provider(self):
+        ch, clk = self.chain(mock_entry("a", ContentRefusal("policy")), mock_entry("b", OK),
+                             max_attempts=4)
+        with self.assertRaises(ContentRefusal):
+            ch.generate("p", timeout=60)
+        self.assertEqual(clk.slept, [])
+
+    def test_an_invalid_schema_is_not_retried_and_not_walked(self):
+        ch, clk = self.chain(mock_entry("a", InvalidModelOutputSchema("shape")), mock_entry("b", OK),
+                             max_attempts=4)
+        with self.assertRaises(InvalidModelOutputSchema):
+            ch.generate("p", timeout=60)
+        self.assertEqual(clk.slept, [])
+
+    def test_an_empty_response_is_retried_once_then_walks(self):
+        ch, clk = self.chain(mock_entry("a", EmptyModelResponse("nothing"), EmptyModelResponse("nothing")),
+                             mock_entry("b", OK), max_attempts=4, retries_per_entry=1, base_s=0.5)
+        self.assertEqual(ch.generate("p", timeout=60), OK)
+        self.assertEqual(clk.slept, [0.5])
+        self.assertEqual(ch.last_call()["skipped"][0]["kind"], "empty_response")
+        self.assertEqual(ch.last_call()["skipped"][0]["retries"], 1)
+
+    def test_a_503_with_a_window_is_not_retried_before_that_window(self):
+        clk = Clock()
+        g = gem([http_error_with(503, {"Retry-After": "7"}), GEMINI_OK])
+        ch = FallbackChain([entry("gemini", "g1", g)], policy=clk.policy(max_attempts=2))
+        self.assertEqual(ch.generate("p", timeout=60), OK)
+        self.assertEqual(clk.slept, [7.0])          # the provider's window, not the 0.5 curve
+
+    def test_a_503_without_a_window_uses_the_computed_backoff(self):
+        clk = Clock()
+        g = gem([503, GEMINI_OK])
+        ch = FallbackChain([entry("gemini", "g1", g)], policy=clk.policy(max_attempts=2))
+        self.assertEqual(ch.generate("p", timeout=60), OK)
+        self.assertEqual(clk.slept, [0.5])
 
 
 class TestPolicyConfig(unittest.TestCase):
