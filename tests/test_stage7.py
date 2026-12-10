@@ -99,12 +99,13 @@ class TestFallback(unittest.TestCase):
             c.generate("p")
         self.assertEqual(cm.exception.kind, "permanent")
 
-    def test_auth_error_does_not_walk(self):
+    def test_auth_error_walks_to_the_next_provider(self):
+        # Changed on purpose (P5 review): a rejected key is one provider's problem, not
+        # the task's. The provider is dropped, never retried, and the chain continues.
         for code in (401, 403):
             c, op = chain(["a", "b"], {"a": [code], "b": [OK]})
-            with self.assertRaises(ModelAuthError):
-                c.generate("p")
-            self.assertEqual([m for m, _ in op.calls], ["a"])
+            self.assertEqual(c.generate("p"), OK)
+            self.assertEqual([m for m, _ in op.calls], ["a", "b"])
 
     def test_bad_request_does_not_walk(self):
         c, op = chain(["a", "b"], {"a": [400], "b": [OK]})
@@ -114,8 +115,10 @@ class TestFallback(unittest.TestCase):
         self.assertEqual([m for m, _ in op.calls], ["a"])
 
     def test_error_after_a_skip_still_stops_at_non_walkable(self):
-        c, op = chain(["a", "b", "c"], {"a": [503], "b": [403], "c": [OK]})
-        with self.assertRaises(ModelAuthError):
+        # 403 now walks (P5 review), so the non-walkable case is a 400: the request itself
+        # is wrong, and another provider would reject it the same way.
+        c, op = chain(["a", "b", "c"], {"a": [503], "b": [400], "c": [OK]})
+        with self.assertRaises(ModelAPIError):
             c.generate("p")
         self.assertEqual([m for m, _ in op.calls], ["a", "b"])
         self.assertEqual(len(c.last_call()["skipped"]), 2)
@@ -251,13 +254,26 @@ class FallbackInRunner(unittest.TestCase):
         self.assertIn("class=retryable attempt=1", body)
         self.assertIn("all 2 model(s) failed", body)
 
-    def test_auth_failure_through_runner_is_terminal_and_does_not_walk(self):
+    def test_auth_failure_through_runner_walks_to_the_second_provider(self):
+        # Changed on purpose (P5 review): this used to assert that a rejected key ended
+        # the task. That encoded single-provider behaviour from before the router
+        # existed; with a fallback chain a bad key on one provider must not kill the
+        # task, so the provider is dropped and the next one answers.
         api = FakeAPI()
         api.add(1)
-        client, cl = self.make([ModelAuthError("bad key")], [])
+        client, cl = self.make([ModelAuthError("bad key")], [OK])
         self.go(api, client)
-        self.assertIn("class=terminal", api.comments_by[1][0]["body"])
-        self.assertEqual(len(cl["b"].calls), 0)
+        self.assertNotIn("class=terminal", api.comments_by[1][0]["body"])
+        self.assertEqual(len(cl["b"].calls), 1)
+
+    def test_every_provider_rejecting_its_key_is_a_configuration_error(self):
+        api = FakeAPI()
+        api.add(1)
+        client, cl = self.make([ModelAuthError("bad key a")], [ModelAuthError("bad key b")])
+        self.go(api, client)
+        body = api.comments_by[1][0]["body"]
+        self.assertIn("class=terminal", body)
+        self.assertIn("credentials", body)
 
 
 def claim(number, token, age=0, now=None):
