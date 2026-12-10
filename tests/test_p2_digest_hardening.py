@@ -89,7 +89,7 @@ class TestDigestFieldsAreNotEditable(Base):
         # the pin is the first line of defence; remove it to reach the second
         _raw_task_update(self.orch.store, t.task_id, spec_digest=None, spec_status=None)
         with self.assertRaises(StoreError) as caught:
-            self.orch.store.update_task(t.task_id, requires=["x", "y"])
+            self.orch.store.update_task(t.task_id, requires=json.dumps(["x", "y"]))
         self.assertIn("live", str(caught.exception))
 
     def test_max_attempts_has_no_write_path_through_the_store(self):
@@ -120,6 +120,48 @@ class TestDigestFieldsAreNotEditable(Base):
             self.orch.store.update_task(t.task_id, payload={"n": 2})
         self.assertIn("payload", str(caught.exception))
         self.assertEqual(self.orch._spec_for(t.task_id).payload, {"n": 1})
+
+    def test_a_pin_and_an_edit_never_leave_a_digest_vouching_for_new_terms(self):
+        """The guard sits inside the write, not in a read before it.
+
+        A task with no digest yet is the window: one thread pins it while another
+        edits a governing field. Either the edit is refused, or it landed first and
+        the digest that gets pinned no longer describes the spec, which is exactly
+        what the dispatch and verification checks refuse. What must never happen is
+        a task whose digest vouches for terms it no longer has.
+        """
+        import threading
+        t = self.submit({"n": 1})
+        _raw_task_update(self.orch.store, t.task_id, spec_digest=None, spec_status=None)
+        spec = self.orch._spec_for(t.task_id)
+        original = specdigest.digest(spec, spec.payload)
+        barrier = threading.Barrier(2)
+        outcome = {}
+
+        def pin():
+            barrier.wait()
+            outcome["pin"] = self.orch.store.pin_spec_digest(
+                t.task_id, original, specdigest.STATUS_PINNED)
+
+        def edit():
+            barrier.wait()
+            try:
+                self.orch.store.update_task(t.task_id, acceptance=json.dumps({"name": "other"}))
+                outcome["edit"] = "written"
+            except StoreError:
+                outcome["edit"] = "refused"
+
+        threads = [threading.Thread(target=pin), threading.Thread(target=edit)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(10)
+        self.assertEqual(sorted(outcome), ["edit", "pin"])
+        if outcome["edit"] == "written":
+            now = self.orch._spec_for(t.task_id)
+            self.assertNotEqual(specdigest.digest(now, now.payload),
+                                self.orch.store.get_task(t.task_id)["spec_digest"],
+                                "the pinned digest still vouches for edited terms")
 
     def test_a_scheduling_field_is_still_editable(self):
         t = self.submit({"n": 1})
