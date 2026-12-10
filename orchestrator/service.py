@@ -492,13 +492,22 @@ class Service:
             if len(master) < 8:
                 raise ConfigError("%s is missing or shorter than 8 characters"
                                   % c["auth_master_env"])
-        revoked = set(c["revoked_workers"])
+        # The live revocation set. P2 owns it: the runner asks it again when a result
+        # arrives, so revoking a worker also refuses a result already in flight.
+        revoked = self.revoked = set(c["revoked_workers"])
         for w in c["extra_workers"]:
             if w["id"] in revoked:
                 # A revoked worker keeps its place in the config but is not registered:
                 # its key buys it no more work, and every other worker is untouched.
                 continue
-            kwargs = {"worker_id": w["id"]}
+            kwargs = {"worker_id": w["id"],
+                      # The secret the worker keys are derived from never reaches a
+                      # worker, not even when an operator allowlists its variable.
+                      "forbid_env": ((c["auth_master_env"],) if c.get("auth_master_env")
+                                     else ()),
+                      # Revocation is checked again when a result arrives, so revoking a
+                      # worker stops a result already in flight, not only future dispatch.
+                      "is_revoked": (lambda wid: wid in self.revoked)}
             if w["env_allow"] is not None:
                 kwargs["env_allow"] = w["env_allow"]
             if w.get("auth_key_env"):
