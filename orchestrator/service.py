@@ -75,7 +75,7 @@ import time
 from .agent import ModelWorker, RESULT_ACCEPTANCE
 from .modelclient import (GeminiModelClient, GeminiFallbackClient, MockModelClient, DEFAULT_KEY_ENV,
                           DEFAULT_MODEL_CHAIN, parse_model_list, FallbackChain, OpenAICompatClient,
-                          alt_provider_specs)
+                          alt_provider_specs, retry_policy_from as model_retry_policy_from)
 from .orchestrator import Orchestrator, OwnershipError
 from .policy import RetryPolicy
 from . import redact as _redact_mod
@@ -392,13 +392,14 @@ def build_client(cfg, environ=None):
     has_key = bool((environ.get(DEFAULT_KEY_ENV) or "").strip())
     mode = cfg["model"]
     specs, skipped = alt_provider_specs(environ)
+    policy = model_retry_policy_from(environ)   # the model-call policy, not the task retry policy
     use_gemini = mode == "gemini" or (mode == "auto" and has_key)
     if use_gemini or (mode == "auto" and specs):
         models = gemini_model_list(cfg, environ) if use_gemini else []
         if use_gemini and not specs:
             if len(models) == 1:
                 return GeminiModelClient(model=models[0])      # single-model behaviour, unchanged
-            return GeminiFallbackClient(models)
+            return GeminiFallbackClient(models, policy=policy)
         entries = [{"provider": "gemini", "model": m, "make": (lambda m=m: GeminiModelClient(model=m))}
                    for m in models]
         for sp in specs:
@@ -407,7 +408,7 @@ def build_client(cfg, environ=None):
                                 "make": (lambda sp=sp, m=m: OpenAICompatClient(
                                     base_url=sp["base_url"], model=m, provider=sp["provider"],
                                     api_key=sp["key"], key_env=sp["key_env"]))})
-        chain = FallbackChain(entries)
+        chain = FallbackChain(entries, policy=policy)
         chain.skipped_providers = skipped
         return chain
     reply = cfg.get("mock_reply")
@@ -448,10 +449,6 @@ class Service:
         self.httpd = None
         self.http_thread = None
         self.secrets = _redact_mod.collect(os.environ, self.cfg["redact"]["env"])
-        # One scrubber, shared by every path that writes: the task file, the status
-        # heartbeat, the error message, and now the attempt evidence the orchestrator
-        # stores (a worker's traceback and stderr tail are free text and can carry a
-        # secret). Handles a JSON-shaped value or a plain string.
         self.accepted_this_run = 0
         self.exit_reason = None
         self.orch = None
