@@ -21,6 +21,9 @@ def mock(text=OK, *script):
 def entry(provider, models=("m1",), text=OK, **kw):
     kw.setdefault("base_url", "https://%s.example.test/v1" % provider)
     kw.setdefault("key_env", "%s_API_KEY" % provider.upper())
+    # Health is declared, never assumed: the helper vouches for the entry so the tests
+    # about order and tasks are not also tests about health.
+    kw.setdefault("health", "ok")
     return ProviderEntry(provider, models=list(models), make=lambda m, t=text: mock(t), **kw)
 
 
@@ -42,6 +45,61 @@ class TestEntries(unittest.TestCase):
         e = entry("p", key_env="MY_KEY")
         self.assertEqual(e.key_env, "MY_KEY")
         self.assertFalse(any("sk-" in str(v) for v in vars(e).values()))
+
+
+class TestEmptyListIsNotEmpty(unittest.TestCase):
+    def test_an_empty_allowed_tasks_allows_nothing(self):
+        # ``None`` means "no provider-side restriction"; an empty list is a restriction to
+        # nothing, and must never be read as permission for every task.
+        reg = ProviderRegistry([entry("a", allowed_tasks=[])], fallback_order=["a"])
+        chosen, left_out = reg.eligible("t")
+        self.assertEqual(chosen, [])
+        self.assertIn("allowed_tasks does not include", left_out[0][1])
+
+
+class TestHealthAndCapacity(unittest.TestCase):
+    """An entry nobody vouched for is not available, and neither is a full one."""
+
+    def test_unknown_health_is_not_treated_as_available(self):
+        reg = ProviderRegistry([entry("a", health=None)], fallback_order=["a"])
+        chosen, left_out = reg.eligible("t")
+        self.assertEqual(chosen, [])
+        self.assertIn("health unknown", left_out[0][1])
+
+    def test_a_down_or_degraded_provider_is_excluded(self):
+        reg = ProviderRegistry([entry("a", health="down"), entry("b", health="degraded"),
+                                entry("c", health="ok")], fallback_order=["a", "b", "c"])
+        chosen, left_out = reg.eligible("t")
+        self.assertEqual([e.provider for e in chosen], ["c"])
+        self.assertIn(("a", "health is 'down'"), left_out)
+
+    def test_a_full_provider_is_excluded_and_a_free_one_is_not(self):
+        reg = ProviderRegistry([entry("a", capacity=2, inflight=2), entry("b", capacity=2, inflight=1)],
+                               fallback_order=["a", "b"])
+        chosen, left_out = reg.eligible("t")
+        self.assertEqual([e.provider for e in chosen], ["b"])
+        self.assertIn("at capacity (2/2 in flight)", left_out[0][1])
+
+    def test_an_entry_with_no_declared_capacity_is_not_capped(self):
+        reg = ProviderRegistry([entry("a")], fallback_order=["a"])
+        self.assertEqual([e.provider for e in reg.eligible("t")[0]], ["a"])
+
+    def test_health_and_inflight_can_be_updated_without_rebuilding_the_registry(self):
+        a = entry("a", capacity=1, inflight=1)
+        reg = ProviderRegistry([a], fallback_order=["a"])
+        self.assertEqual(reg.eligible("t")[0], [])
+        reg.mark_inflight("a", 0)
+        self.assertEqual([e.provider for e in reg.eligible("t")[0]], ["a"])
+        reg.mark_health("a", "down")
+        self.assertEqual(reg.eligible("t")[0], [])
+        reg.mark_health("a", "ok")
+        self.assertEqual([e.provider for e in reg.eligible("t")[0]], ["a"])
+
+    def test_nothing_available_names_health_as_the_reason(self):
+        reg = ProviderRegistry([entry("a", health=None)], fallback_order=["a"])
+        with self.assertRaises(ProviderError) as ctx:
+            reg.chain_entries("t")
+        self.assertIn("health unknown", str(ctx.exception))
 
 
 class TestOrder(unittest.TestCase):
