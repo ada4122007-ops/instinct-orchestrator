@@ -212,8 +212,10 @@ class HarnessSelfTest(unittest.TestCase):
 
     def test_a_partial_install_is_rolled_back(self):
         # A socket entry point that refuses to be replaced must not leave the module
-        # half-blocked: what was already patched has to be put back and the error
-        # re-raised as it was.
+        # half-blocked: what was already patched has to be put back, the same
+        # exception object has to come out, and the guard must stay usable.
+        boom = OSError("attribute is read-only")
+
         class Hostile:
             def __init__(self):
                 object.__setattr__(self, "connect", original_connect)
@@ -221,7 +223,7 @@ class HarnessSelfTest(unittest.TestCase):
 
             def __setattr__(self, name, value):
                 if name == "connect_ex":
-                    raise OSError("attribute is read-only")
+                    raise boom
                 object.__setattr__(self, name, value)
 
         original_socket = socket.socket
@@ -230,16 +232,45 @@ class HarnessSelfTest(unittest.TestCase):
         hostile = Hostile()
         socket.socket = hostile
         try:
-            with self.assertRaises(OSError):
-                Offline().__enter__()
+            harness = Offline()
+            with self.assertRaises(OSError) as caught:
+                harness.__enter__()
+            self.assertIs(caught.exception, boom,
+                          "the install error was replaced instead of re-raised")
             self.assertIs(hostile.connect, original_connect,
                           "the patched entry point was left blocked after a failed install")
-            self.assertIs(hostile.connect_ex, original_connect_ex)
+            self.assertEqual(harness._saved, {},
+                             "the harness kept state from the failed install")
         finally:
             socket.socket = original_socket
         # and the module is still usable: a normal block installs and lifts cleanly
         with Offline() as net:
             self.assertEqual(net.attempts, [])
+
+    def test_a_restore_that_fails_does_not_stop_the_others(self):
+        # Restoring one entry can fail too; the rest must still be put back.
+        restored = []
+
+        class RefusesRestore:
+            def __setattr__(self, name, value):
+                raise OSError("cannot put this one back")
+
+        class Accepts:
+            def __init__(self):
+                self.value = "blocked"
+
+            def __setattr__(self, name, value):
+                self.__dict__[name] = value
+                if value == "original":
+                    restored.append(name)
+
+        harness = Offline()
+        harness._saved = {"connect": (RefusesRestore(), "original"),
+                          "getaddrinfo": (Accepts(), "original")}
+        harness._restore()
+        self.assertEqual(restored, ["getaddrinfo"],
+                         "a failed restore stopped the remaining entries")
+        self.assertEqual(harness._saved, {})
 
     def test_the_guard_records_nothing_for_pure_computation(self):
         with Offline() as net:
