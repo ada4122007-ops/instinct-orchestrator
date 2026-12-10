@@ -75,7 +75,7 @@ import time
 from .agent import ModelWorker, RESULT_ACCEPTANCE
 from .modelclient import (GeminiModelClient, GeminiFallbackClient, MockModelClient, DEFAULT_KEY_ENV,
                           DEFAULT_MODEL_CHAIN, parse_model_list, FallbackChain, OpenAICompatClient,
-                          alt_provider_specs, retry_policy_from as model_retry_policy_from)
+                          alt_provider_specs)
 from .orchestrator import Orchestrator, OwnershipError
 from .policy import RetryPolicy
 from . import redact as _redact_mod
@@ -392,14 +392,13 @@ def build_client(cfg, environ=None):
     has_key = bool((environ.get(DEFAULT_KEY_ENV) or "").strip())
     mode = cfg["model"]
     specs, skipped = alt_provider_specs(environ)
-    policy = model_retry_policy_from(environ)   # the model-call policy, not the task retry policy
     use_gemini = mode == "gemini" or (mode == "auto" and has_key)
     if use_gemini or (mode == "auto" and specs):
         models = gemini_model_list(cfg, environ) if use_gemini else []
         if use_gemini and not specs:
             if len(models) == 1:
                 return GeminiModelClient(model=models[0])      # single-model behaviour, unchanged
-            return GeminiFallbackClient(models, policy=policy)
+            return GeminiFallbackClient(models)
         entries = [{"provider": "gemini", "model": m, "make": (lambda m=m: GeminiModelClient(model=m))}
                    for m in models]
         for sp in specs:
@@ -408,7 +407,7 @@ def build_client(cfg, environ=None):
                                 "make": (lambda sp=sp, m=m: OpenAICompatClient(
                                     base_url=sp["base_url"], model=m, provider=sp["provider"],
                                     api_key=sp["key"], key_env=sp["key_env"]))})
-        chain = FallbackChain(entries, policy=policy)
+        chain = FallbackChain(entries)
         chain.skipped_providers = skipped
         return chain
     reply = cfg.get("mock_reply")
