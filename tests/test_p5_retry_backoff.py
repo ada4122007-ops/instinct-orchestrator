@@ -12,8 +12,8 @@ from orchestrator.modelclient import (DEFAULT_MAX_ATTEMPTS, ContentRefusal, Empt
                                       FallbackChain, GeminiModelClient, InvalidModelOutputSchema,
                                       MalformedModelOutput, MockModelClient, ModelAPIError,
                                       ModelAuthError, ModelForbidden, OpenAICompatClient,
-                                      RetryPolicy, parse_retry_after, retry_after_from,
-                                      retry_policy_from)
+                                      RetryPolicy, UNHONOURABLE, parse_retry_after,
+                                      retry_after_from, retry_policy_from)
 from orchestrator.service import build_client, load_config  # noqa: E402
 from tests.test_stage9 import (ENV_BASE, KEY, OK, Resp, chat, client, entry,  # noqa: E402
                                http_error)
@@ -58,6 +58,27 @@ def gem(script, **kw):
 
 
 GEMINI_OK = {"candidates": [{"content": {"parts": [{"text": OK}]}}]}
+
+
+class TestHonourWindow(unittest.TestCase):
+    """What the policy will wait for, and what it refuses to shorten."""
+
+    def test_a_window_inside_the_ceiling_is_waited_for(self):
+        self.assertEqual(RetryPolicy(retry_after_max_s=60.0).honour(30.0), 30.0)
+
+    def test_a_window_past_the_ceiling_is_unhonourable_not_shortened(self):
+        self.assertIs(RetryPolicy(retry_after_max_s=60.0).honour(90.0), UNHONOURABLE)
+
+    def test_zero_is_unhonourable_for_any_positive_window(self):
+        policy = RetryPolicy(retry_after_max_s=0.0)
+        self.assertIs(policy.honour(120.0), UNHONOURABLE)
+        self.assertEqual(policy.honour(0.0), 0.0)          # "come back now" is not a wait
+
+    def test_no_ceiling_honours_every_window(self):
+        self.assertEqual(RetryPolicy(retry_after_max_s=None).honour(900.0), 900.0)
+
+    def test_no_window_returns_none(self):
+        self.assertIsNone(RetryPolicy().honour(None))
 
 
 class TestParseRetryAfter(unittest.TestCase):
@@ -148,13 +169,58 @@ class TestChainHonoursRetryAfter(unittest.TestCase):
         self.assertEqual(ch.last_call()["provider"], "groq")
         self.assertEqual(ch.last_call()["skipped"][0]["kind"], "quota")
 
-    def test_an_absurd_window_is_clamped_to_the_ceiling(self):
+    def test_a_window_past_the_ceiling_is_never_shortened_and_the_provider_cools_down(self):
+        # A window longer than the policy will wait for is not clamped into an early
+        # retry: that would ask the provider again before the window it declared. The
+        # provider is left out for the window it asked for and the chain moves on.
         clk = Clock()
-        g = gem([http_error_with(429, {"Retry-After": "86400"}), GEMINI_OK])
-        ch = FallbackChain([entry("gemini", "g1", g)],
-                           policy=clk.policy(max_attempts=2, retry_after_max_s=10.0))
+        g = gem([http_error_with(429, {"Retry-After": "86400"})])
+        o, op = client([chat(OK), chat(OK)])
+        ch = FallbackChain([entry("gemini", "g1", g), entry("groq", "m1", o)],
+                           policy=clk.policy(max_attempts=3, retry_after_max_s=10.0))
         self.assertEqual(ch.generate("p"), OK)
-        self.assertEqual(clk.slept, [10.0])
+        self.assertEqual(clk.slept, [])                    # nothing was waited for
+        self.assertEqual(len(g._opener.calls), 1)          # and it was not re-asked
+        self.assertEqual(ch.last_call()["provider"], "groq")
+        self.assertEqual(ch.last_call()["skipped"][0]["kind"], "quota")
+        self.assertEqual(ch.generate("p"), OK)             # still out for the window it asked for
+        self.assertEqual(len(g._opener.calls), 1)
+
+    def test_zero_means_never_wait_not_ignore_the_window(self):
+        # MODEL_RETRY_AFTER_MAX_S=0 must not turn a declared window into an instant retry.
+        clk = Clock()
+        g = gem([http_error_with(429, {"Retry-After": "120"})])
+        o, op = client([chat(OK)])
+        ch = FallbackChain([entry("gemini", "g1", g), entry("groq", "m1", o)],
+                           policy=clk.policy(max_attempts=3, retry_after_max_s=0.0))
+        self.assertEqual(ch.generate("p"), OK)
+        self.assertEqual(clk.slept, [])
+        self.assertEqual(len(g._opener.calls), 1)
+        self.assertEqual(ch.last_call()["provider"], "groq")
+
+    def test_a_503_window_past_the_ceiling_is_not_retried_early(self):
+        clk = Clock()
+        g = gem([http_error_with(503, {"Retry-After": "600"})])
+        o, op = client([chat(OK)])
+        ch = FallbackChain([entry("gemini", "g1", g), entry("groq", "m1", o)],
+                           policy=clk.policy(max_attempts=3, retry_after_max_s=10.0))
+        self.assertEqual(ch.generate("p"), OK)
+        self.assertEqual(clk.slept, [])
+        self.assertEqual(len(g._opener.calls), 1)
+        self.assertEqual(ch.last_call()["provider"], "groq")
+
+    def test_a_mixed_failure_is_not_reported_as_one_auth_error(self):
+        # One 401 and one overload is not "every provider rejected its credentials".
+        g = gem([http_error_with(401, {})])
+        o, op = client([chat(OK)])
+        o2 = MockModelClient(ModelAPIError("boom", kind="retryable"))
+        ch = FallbackChain([entry("gemini", "g1", g), entry("mock", "m1", o2)],
+                           policy=RetryPolicy.disabled())
+        with self.assertRaises(ModelAPIError) as ctx:
+            ch.generate("p")
+        self.assertNotIsInstance(ctx.exception, ModelAuthError)
+        self.assertIn("all 2 model(s) failed", str(ctx.exception))
+        self.assertEqual(len(g._opener.calls), 1)
 
     def test_a_429_without_a_window_cools_the_provider_down(self):
         clk = Clock()
