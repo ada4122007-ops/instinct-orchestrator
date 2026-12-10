@@ -23,6 +23,9 @@ environment variable that holds its key, never the key itself.
 """
 
 
+HEALTH_STATES = frozenset({"ok", "degraded", "down"})
+
+
 class ProviderError(Exception):
     """The registry cannot produce a usable chain."""
 
@@ -50,6 +53,16 @@ class ProviderEntry:
         self.make = make
         self.base_url = (base_url or "").strip() or None
         self.key_env = (key_env or "").strip() or None
+        if allowed_tasks is not None:
+            if isinstance(allowed_tasks, str):
+                # A bare string is iterable, and frozenset("chat") would silently become
+                # four one-letter tasks.
+                raise ProviderError("provider %r: allowed_tasks must be a collection of "
+                                    "task names, not a string" % provider)
+            for task in allowed_tasks:
+                if not isinstance(task, str) or not task.strip():
+                    raise ProviderError("provider %r: allowed_tasks entries must be "
+                                        "non-empty task names, got %r" % (provider, task))
         self.allowed_tasks = None if allowed_tasks is None else frozenset(allowed_tasks)
         self.enabled = bool(enabled)
         self.notes = notes or ""
@@ -57,6 +70,11 @@ class ProviderEntry:
         # or "down"; ``None`` means nobody said, and an entry nobody vouched for is not
         # treated as available. ``capacity`` is the number of concurrent calls this
         # connection allows, ``None`` meaning it declared no limit.
+        if health is not None:
+            state = str(health).strip().lower()
+            if state not in HEALTH_STATES:
+                raise ProviderError("provider %r: health must be one of %s or None, got %r"
+                                    % (provider, ", ".join(sorted(HEALTH_STATES)), health))
         self.health = None if health is None else str(health).strip().lower()
         self.capacity = None if capacity is None else max(0, int(capacity))
         self.inflight = max(0, int(inflight))
