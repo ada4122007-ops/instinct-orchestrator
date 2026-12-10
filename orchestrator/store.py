@@ -160,10 +160,26 @@ def _migrate(conn):
         conn.execute("ALTER TABLE orch_tasks ADD COLUMN spec_status TEXT")
 
 
+# The fields that decide what a worker must do or what counts as acceptable. Once a
+# task's spec is pinned, changing one of these would run or verify a task under terms
+# nobody approved, so the storage interface refuses it: re-approval is a new task
+# (or a new pin), never a quiet edit under a digest that still names the old terms.
+# max_attempts and payload are governing too, but they are not columns this table
+# can write: both live on the core task row (taskcore.tasks), are written once at
+# enqueue, and no interface updates them afterwards. A change made there out of
+# band is caught where it matters, by the digest check at dispatch and verification.
+GOVERNING_FIELDS = frozenset({
+    "requires", "depends_on", "acceptance", "deadline", "attempt_timeout",
+    "heartbeat_timeout", "progress_timeout", "on_verification_failure",
+    "max_verification_failures",
+})
+
+# spec_digest and spec_status are deliberately absent: they are written only by
+# pin_spec_digest(), whose conditional UPDATE is what makes a pin happen once.
 TASK_FIELDS = frozenset({
     "priority", "requires", "depends_on", "acceptance", "deadline", "attempt_timeout",
     "heartbeat_timeout", "progress_timeout", "on_verification_failure",
-    "max_verification_failures", "idem_key", "spec_digest", "spec_status", "backoff_until",
+    "max_verification_failures", "idem_key", "backoff_until",
     "retry_delay",
     "last_failure_kind", "last_failure_at", "verification_status", "verification_failures",
     "last_progress_at", "last_assignment_id", "dispatched_count", "banned_workers",
@@ -431,11 +447,34 @@ class OrchestrationStore:
             raise StoreError("unknown orch_tasks fields: %s" % sorted(bad))
         if not fields:
             return
+        governing = GOVERNING_FIELDS & set(fields)
+        if governing:
+            self._refuse_governing_edit(task_id, governing)
         fields.setdefault("updated_at", self.clock())
         q = ", ".join("%s=?" % k for k in fields)
         with self.tx():
             self._exec("UPDATE orch_tasks SET %s WHERE task_id=?" % q,
                        (*fields.values(), task_id))
+
+    def _refuse_governing_edit(self, task_id, governing):
+        """Refuse a change to the terms a task runs under, once they are fixed.
+
+        Two moments make an edit unsafe: a pinned spec (the digest names the terms
+        that were approved) and a live assignment (a worker is running or a result
+        is being verified under the current terms). Either way the caller has to
+        re-approve instead of editing.
+        """
+        row = self._exec("SELECT spec_digest FROM orch_tasks WHERE task_id=?",
+                         (task_id,)).fetchone()
+        if row is not None and row["spec_digest"]:
+            raise StoreError("spec fields are fixed once the spec is pinned: %s"
+                             % sorted(governing))
+        live = self._exec(
+            "SELECT assignment_id FROM orch_assignments WHERE task_id=? AND state IN "
+            "('reserved','active','execution_done','verifying') LIMIT 1", (task_id,)).fetchone()
+        if live is not None:
+            raise StoreError("spec fields cannot change while an assignment is live: %s"
+                             % sorted(governing))
 
     def pin_spec_digest(self, task_id, digest, status):
         """Record a task's spec digest exactly once, atomically.
