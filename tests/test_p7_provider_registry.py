@@ -47,6 +47,55 @@ class TestEntries(unittest.TestCase):
         self.assertFalse(any("sk-" in str(v) for v in vars(e).values()))
 
 
+class TestTheThreeCasesAreDistinct(unittest.TestCase):
+    """More models, more credentials and more endpoints are three different things."""
+
+    def test_more_models_on_one_endpoint_is_still_one_boundary(self):
+        a = entry("p", models=["m1"], key_env="P_KEY")
+        b = entry("p", models=["m2", "m3"], key_env="P_KEY")
+        reg = ProviderRegistry([a, b], fallback_order=["p"])
+        self.assertEqual(len(reg.boundaries()), 1)
+        # the first entry wins, so its models are the ones in the chain
+        self.assertEqual([e["model"] for e in reg.chain_entries("t")], ["m1"])
+
+    def test_a_second_credential_on_one_endpoint_is_a_second_boundary(self):
+        # Deliberately not merged: a second key is a second connection, with its own
+        # health and its own capacity, so one exhausted key cannot speak for the other.
+        a = entry("p", key_env="P_KEY_1")
+        b = entry("p", key_env="P_KEY_2")
+        self.assertNotEqual(a.boundary, b.boundary)
+        reg = ProviderRegistry([a, b], fallback_order=["p"])
+        self.assertEqual(len(reg.boundaries()), 2)
+        # naming the provider once puts both of its connections in the chain
+        self.assertEqual([e["provider"] for e in reg.chain_entries("t")], ["p", "p"])
+
+    def test_one_rejected_key_does_not_exclude_the_providers_other_connection(self):
+        a = entry("p", key_env="P_KEY_1")
+        b = entry("p", key_env="P_KEY_2")
+        reg = ProviderRegistry([a, b], fallback_order=["p"])
+        reg.exclude(a, "401 on the first key")
+        chosen, left_out = reg.eligible("t")
+        self.assertEqual([e.key_env for e in chosen], ["P_KEY_2"])
+        self.assertIn("401 on the first key", left_out[0][1])
+        self.assertFalse(reg.is_excluded("p"))       # the provider is not dead, one key is
+        reg.exclude("p", "operator took the provider out")
+        self.assertEqual(reg.eligible("t")[0], [])
+        self.assertTrue(reg.is_excluded("p"))
+
+    def test_a_second_endpoint_for_one_provider_is_a_second_boundary(self):
+        a = entry("p", base_url="https://eu.example.test/v1")
+        b = entry("p", base_url="https://us.example.test/v1")
+        self.assertNotEqual(a.boundary, b.boundary)
+
+    def test_health_is_tracked_per_boundary_not_per_provider_name(self):
+        a = entry("p", key_env="P_KEY_1", health="ok")
+        b = entry("p", key_env="P_KEY_2", health="down")
+        reg = ProviderRegistry([a, b], fallback_order=["p", "p"])
+        self.assertEqual(len(reg.boundaries()), 2)
+        self.assertEqual(a.health, "ok")
+        self.assertEqual(b.health, "down")
+
+
 class TestEmptyListIsNotEmpty(unittest.TestCase):
     def test_an_empty_allowed_tasks_allows_nothing(self):
         # ``None`` means "no provider-side restriction"; an empty list is a restriction to
