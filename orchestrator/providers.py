@@ -129,16 +129,20 @@ class ProviderRegistry:
         return out
 
     def _ordered(self):
-        """Entries in `fallback_order`, then any enabled entry the order does not name is
-        left out on purpose: an enabled provider is not permission to use it."""
+        """Entries in `fallback_order`; an entry the order does not name is left out on
+        purpose, because an enabled provider is not permission to use it.
+
+        `fallback_order` names providers, and a provider may own more than one connection
+        boundary (a second key, a second region). Naming it once puts all of its
+        boundaries in the chain, in configuration order, so a second credential is not
+        silently dropped just because the order names providers rather than connections.
+        """
         by_provider = {}
         for entry in self.boundaries():
-            by_provider.setdefault(entry.provider, entry)
+            by_provider.setdefault(entry.provider, []).append(entry)
         ordered = []
         for name in self.fallback_order:
-            entry = by_provider.pop(name, None)
-            if entry is not None:
-                ordered.append(entry)
+            ordered.extend(by_provider.pop(name, []))
         return ordered
 
     def eligible(self, task):
@@ -155,8 +159,8 @@ class ProviderRegistry:
         for entry in self._ordered():
             if not entry.enabled:
                 left_out.append((entry.provider, "disabled in the configuration"))
-            elif entry.provider in self.excluded:
-                left_out.append((entry.provider, "excluded: %s" % self.excluded[entry.provider]))
+            elif entry.boundary in self.excluded:
+                left_out.append((entry.provider, "excluded: %s" % self.excluded[entry.boundary]))
             elif not entry.available:
                 left_out.append((entry.provider, entry.unavailable_reason))
             elif not entry.allows(task):
@@ -191,13 +195,30 @@ class ProviderRegistry:
             if entry.provider == provider:
                 entry.inflight = max(0, int(inflight))
 
-    def exclude(self, provider, reason="auth rejected"):
-        """Take a provider out of the chain for this process and remember why."""
-        self.excluded[provider] = reason
+    def exclude(self, target, reason="auth rejected"):
+        """Take a connection out of the chain for this process and remember why.
 
-    def reinstate(self, provider):
-        """Put a provider back, for an operator who fixed the key."""
-        self.excluded.pop(provider, None)
+        `target` is a `ProviderEntry`, a boundary tuple, or a provider name. A name is the
+        blunt instrument: it excludes every boundary that provider owns, which is what an
+        operator means by "stop using this provider". A rejected key is not that -- one bad
+        credential says nothing about the provider's other connection -- so a caller that
+        knows which connection failed passes the entry and leaves the rest alone.
+        """
+        for boundary in self._boundaries_of(target):
+            self.excluded[boundary] = reason
 
-    def is_excluded(self, provider):
-        return provider in self.excluded
+    def reinstate(self, target):
+        """Put a connection back, for an operator who fixed the key."""
+        for boundary in self._boundaries_of(target):
+            self.excluded.pop(boundary, None)
+
+    def is_excluded(self, target):
+        boundaries = self._boundaries_of(target)
+        return bool(boundaries) and all(b in self.excluded for b in boundaries)
+
+    def _boundaries_of(self, target):
+        if isinstance(target, ProviderEntry):
+            return [target.boundary]
+        if isinstance(target, tuple):
+            return [target]
+        return [e.boundary for e in self.boundaries() if e.provider == target]
