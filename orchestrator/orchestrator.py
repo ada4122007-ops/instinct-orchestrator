@@ -585,6 +585,20 @@ class Orchestrator:
             self._wake.set()
         return SubmitResult(tid, created, spec, row)
 
+    def _pin_spec_digest(self, spec, legacy=False):
+        """Pin the spec's digest once, atomically, and say whether we won.
+
+        The store does the arbitration (a conditional UPDATE that only fires while
+        the digest is still NULL), so two dispatchers racing on the same legacy task
+        cannot record two different digests, and the classification travels with the
+        digest in the same statement.
+        """
+        candidate = specdigest.digest(spec, spec.payload)
+        status = specdigest.STATUS_LEGACY_PINNED if legacy else specdigest.STATUS_PINNED
+        recorded, won = self.store.pin_spec_digest(spec.task_id, candidate, status)
+        spec.spec_digest = recorded
+        return recorded, won
+
     def _record_spec_digest(self, spec, legacy=False):
         """Record the digest of the spec as approved.
 
@@ -598,23 +612,7 @@ class Orchestrator:
         classified apart (spec_status) for exactly that reason, so a legacy pin is
         never read as evidence that the spec was unchanged since submission.
         """
-        if not spec.spec_digest:
-            spec.spec_digest = specdigest.digest(spec, spec.payload)
-        meta = self.store.get_task(spec.task_id) or {}
-        recorded = meta.get("spec_digest")
-        if not recorded:
-            if legacy:
-                if not meta.get("spec_status"):
-                    # Classify before pinning: until a digest is recorded, this
-                    # task's spec history is unverified, and that stands on its own.
-                    self.store.update_task(spec.task_id,
-                                           spec_status=specdigest.STATUS_LEGACY_UNVERIFIED)
-                self.store.update_task(spec.task_id, spec_digest=spec.spec_digest,
-                                       spec_status=specdigest.STATUS_LEGACY_PINNED)
-            else:
-                self.store.update_task(spec.task_id, spec_digest=spec.spec_digest,
-                                       spec_status=specdigest.STATUS_PINNED)
-            recorded = spec.spec_digest
+        recorded, _won = self._pin_spec_digest(spec, legacy=legacy)
         spec.spec_digest = recorded
         return recorded
 
@@ -1497,9 +1495,12 @@ class Orchestrator:
             # existed at submission. If an edit happened before this point there is
             # no record of it and the pin cannot show one, so a task whose history
             # matters needs re-approval rather than trust in this record.
-            self._record_spec_digest(spec, legacy=True)
-            self.store.event("spec_digest_legacy_backfill", task_id=spec.task_id,
-                             detail={"digest": spec.spec_digest,
+            digest, won = self._pin_spec_digest(spec, legacy=True)
+            if won:
+                # Only the dispatcher that actually recorded the pin writes the
+                # event: a loser read the winner's digest and has nothing new to say.
+                self.store.event("spec_digest_legacy_backfill", task_id=spec.task_id,
+                             detail={"digest": digest,
                                      "prior_digest": None,
                                      "recorded_at": now,
                                      "spec_status_before": specdigest.STATUS_LEGACY_UNVERIFIED,
