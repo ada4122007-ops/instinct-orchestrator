@@ -47,6 +47,34 @@ class TestEntries(unittest.TestCase):
         self.assertFalse(any("sk-" in str(v) for v in vars(e).values()))
 
 
+class TestDeclaredValuesAreValidated(unittest.TestCase):
+    def test_health_must_be_a_known_state_or_none(self):
+        with self.assertRaises(ProviderError):
+            entry("p", health="fine")
+        with self.assertRaises(ProviderError):
+            entry("p", health=1)
+        self.assertIsNone(entry("p", health=None).health)
+
+    def test_allowed_tasks_must_be_a_collection_of_names(self):
+        with self.assertRaises(ProviderError):
+            entry("p", allowed_tasks="chat")          # not four one-letter tasks
+        with self.assertRaises(ProviderError):
+            entry("p", allowed_tasks=["chat", ""])
+        with self.assertRaises(ProviderError):
+            entry("p", allowed_tasks=[1])
+        self.assertEqual(entry("p", allowed_tasks=["chat"]).allowed_tasks, frozenset({"chat"}))
+
+    def test_the_factory_is_not_part_of_the_connection_identity(self):
+        # Two entries on one boundary may build their clients differently; the first
+        # entry's factory is the one used, which is the documented behaviour.
+        a = entry("p", models=["m1"])
+        b = ProviderEntry("p", models=["m1"], make=lambda m: mock("other"), health="ok",
+                          base_url=a.base_url, key_env=a.key_env)
+        reg = ProviderRegistry([a, b], fallback_order=["p"])
+        self.assertEqual(len(reg.boundaries()), 1)
+        self.assertIs(reg.boundaries()[0], a)
+
+
 class TestTheThreeCasesAreDistinct(unittest.TestCase):
     """More models, more credentials and more endpoints are three different things."""
 
