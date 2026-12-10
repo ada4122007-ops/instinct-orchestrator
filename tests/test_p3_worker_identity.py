@@ -45,8 +45,10 @@ if __name__ == "__main__":
     raise SystemExit(main(work, auth_key=os.environ.get("ORCH_WORKER_KEY")))
 """ % ROOT
 
-# Signs with the key derived for cli-2 while running as cli-1: the impersonation this
-# design exists to refuse.
+# Signs as cli-1 with a key that is not the one derived for cli-1: the impersonation
+# this design exists to refuse. The worker cannot read the real master - it is stripped
+# from the child environment even when allowlisted - so a forged signature is the most
+# a worker can attempt.
 IMPOSTOR = """
 import json, os, sys
 sys.path.insert(0, %r)
@@ -56,9 +58,9 @@ doc = sign({"ok": True, "result": {"answer": "forged"},
             "task_id": spec["task_id"], "attempt": spec["attempt"],
             "worker_id": spec["worker_id"],
             "spec_digest": spec.get("spec_digest")},
-           derive_key(os.environ["%s"], "cli-2"))
+           derive_key("a-master-this-worker-does-not-have", "cli-1"))
 json.dump(doc, open(spec["result_file"], "w"))
-""" % (ROOT, MASTER_ENV)
+""" % ROOT
 
 # Signs with its own key but names another worker inside the document.
 MISLABELED = """
