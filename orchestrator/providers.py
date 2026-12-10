@@ -36,7 +36,8 @@ class ProviderEntry:
     """
 
     def __init__(self, provider, *, models, make, base_url=None, key_env=None,
-                 allowed_tasks=None, enabled=True, notes=None):
+                 allowed_tasks=None, enabled=True, notes=None,
+                 health=None, capacity=None, inflight=0):
         if not provider or not isinstance(provider, str):
             raise ProviderError("a provider entry needs a provider name")
         models = [m for m in (models or []) if isinstance(m, str) and m.strip()]
@@ -52,11 +53,37 @@ class ProviderEntry:
         self.allowed_tasks = None if allowed_tasks is None else frozenset(allowed_tasks)
         self.enabled = bool(enabled)
         self.notes = notes or ""
+        # Health and capacity are declared, never guessed. ``health`` is "ok", "degraded"
+        # or "down"; ``None`` means nobody said, and an entry nobody vouched for is not
+        # treated as available. ``capacity`` is the number of concurrent calls this
+        # connection allows, ``None`` meaning it declared no limit.
+        self.health = None if health is None else str(health).strip().lower()
+        self.capacity = None if capacity is None else max(0, int(capacity))
+        self.inflight = max(0, int(inflight))
 
     @property
     def boundary(self):
         """The identity of the connection: the same base URL and key variable is one provider."""
         return (self.provider, self.base_url or "", self.key_env or "")
+
+    @property
+    def available(self):
+        """Whether this entry may be used right now, from what it declared."""
+        if self.health != "ok":
+            return False
+        if self.capacity is not None and self.inflight >= self.capacity:
+            return False
+        return True
+
+    @property
+    def unavailable_reason(self):
+        if self.health is None:
+            return "health unknown: nothing vouched for this connection"
+        if self.health != "ok":
+            return "health is %r" % self.health
+        if self.capacity is not None and self.inflight >= self.capacity:
+            return "at capacity (%d/%d in flight)" % (self.inflight, self.capacity)
+        return None
 
     def allows(self, task):
         """Whether this provider may be asked to do `task`.
@@ -130,6 +157,8 @@ class ProviderRegistry:
                 left_out.append((entry.provider, "disabled in the configuration"))
             elif entry.provider in self.excluded:
                 left_out.append((entry.provider, "excluded: %s" % self.excluded[entry.provider]))
+            elif not entry.available:
+                left_out.append((entry.provider, entry.unavailable_reason))
             elif not entry.allows(task):
                 left_out.append((entry.provider, "its allowed_tasks does not include %r" % task))
             else:
@@ -150,6 +179,18 @@ class ProviderRegistry:
         return out
 
     # -- operational exclusion ------------------------------------------ #
+    def mark_health(self, provider, health):
+        """Record a health observation for a provider, for the next eligibility pass."""
+        for entry in self.entries:
+            if entry.provider == provider:
+                entry.health = None if health is None else str(health).strip().lower()
+
+    def mark_inflight(self, provider, inflight):
+        """Record how many calls this connection currently has in flight."""
+        for entry in self.entries:
+            if entry.provider == provider:
+                entry.inflight = max(0, int(inflight))
+
     def exclude(self, provider, reason="auth rejected"):
         """Take a provider out of the chain for this process and remember why."""
         self.excluded[provider] = reason
