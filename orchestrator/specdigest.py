@@ -133,7 +133,14 @@ def _canon(v):
             raise ValueError("non-finite number in a governing field")
         return int(v) if v.is_integer() else v
     if isinstance(v, dict):
-        return {str(k): _canon(x) for k, x in v.items()}
+        # Keys must already be strings. Coercing them would hash a spec that the
+        # store cannot reproduce: JSON turns True into "true" while str() gives
+        # "True", so the digest of the value read back would differ from the one
+        # recorded. A governing field with a non-string key is refused instead.
+        for k in v:
+            if not isinstance(k, str):
+                raise ValueError("non-string key in a governing field: %r" % (k,))
+        return {k: _canon(x) for k, x in v.items()}
     if isinstance(v, (list, tuple)):
         return [_canon(x) for x in v]
     return v
@@ -148,9 +155,14 @@ def canonical(spec, payload):
 
 
 def canonical_bytes(spec, payload):
-    """Canonical JSON: sorted keys, no whitespace, UTF-8, stable number forms."""
+    """Canonical JSON: sorted keys, no whitespace, UTF-8, stable number forms.
+
+    No default= fallback: a value the encoder cannot represent is refused, because
+    a coerced representation (str(), repr()) is not what the store holds and the
+    digest would stop identifying the spec that was approved.
+    """
     return json.dumps(canonical(spec, payload), sort_keys=True, ensure_ascii=False,
-                      separators=(",", ":"), default=str).encode("utf-8")
+                      separators=(",", ":")).encode("utf-8")
 
 
 def digest(spec, payload):
