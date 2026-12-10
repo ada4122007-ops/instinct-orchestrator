@@ -29,7 +29,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import orch_support  # noqa: E402,F401
 from orch_support import Base  # noqa: E402
-from test_github_runner import FakeAPI, env, good  # noqa: E402
+from test_github_runner import FakeAPI, env, good
+from orchestrator.modelclient import MockModelClient  # noqa: E402
 
 from orchestrator import github_runner as gr  # noqa: E402
 
@@ -78,6 +79,16 @@ class TestTheClaimIsALease(Base):
         self.assertEqual(len(api.comments(1)), 1, "the refresh must not add a comment")
         self.assertIn("at=%d" % int(now[0]), api.comments(1)[0]["body"])
 
+    def test_an_expired_claim_is_not_revived(self):
+        api = FakeAPI()
+        api.add(1)
+        cid = self.post_claim(api, 1, "run-a", 1000)
+        keeper = gr._ClaimKeeper(api, claims_for(api, "run-a", [1], [cid]),
+                                 "run-a", TTL, lambda *_: None, clock=lambda: 1060)
+        keeper.renew_once()
+        self.assertIn(1, keeper.failed)
+        self.assertNotIn(("edit", cid), api.calls)
+
     def test_a_finished_issue_is_not_refreshed(self):
         api = FakeAPI()
         api.add(1)
@@ -112,10 +123,13 @@ class TestPublishingChecksOwnership(Base):
                                  interval=1, clock=lambda: now)
         keeper.renew_once()
         self.assertIn(1, keeper.failed)
-        errors, log = self.publish(api, {"token": "run-a", "ttl_seconds": TTL}, now + 100)
-        self.assertEqual(errors, 0)
-        self.assertEqual(api.posts(), [], "a run whose claim lapsed must not publish")
-        self.assertIn("no longer holds the claim", log)
+        with mock.patch.object(gr.time, "time", return_value=now + 10):
+            errors = keeper.publish(1, self.result(), "mock", 0, 3, 0)
+        self.assertEqual(errors, 1)
+        self.assertEqual(api.posts(), [], "a failed renewal blocks publication before expiry")
+        api.fail_edit = False
+        keeper.renew_once()
+        self.assertEqual(api.calls.count(("edit", cid)), 1)
         self.assertEqual(api.issues[1]["state"], "open")
 
     def test_a_run_that_lost_the_claim_publishes_nothing(self):
@@ -152,6 +166,67 @@ class TestTwoRunsOnOneIssue(Base):
         self.assertEqual(rc, 0, log)
         self.assertEqual(api.posts(), [], "the second run must not answer a claimed issue")
         self.assertIn("another run", log)
+
+    def test_two_full_runs_overlap_and_only_one_publishes(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        api = FakeAPI()
+        api.add(1)
+        working = threading.Event()
+        finish = threading.Event()
+        lines_a, lines_b = [], []
+
+        def complete(_):
+            working.set()
+            if not finish.wait(8):
+                raise RuntimeError("test did not release first run")
+            return json.dumps({"answer": "from A"})
+
+        a = MockModelClient(complete)
+        b = good("from B")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(gr.run, env(), api=api, client=a, out=lines_a.append)
+            try:
+                self.assertTrue(working.wait(5), lines_a)
+                second = pool.submit(gr.run, env(), api=api, client=b, out=lines_b.append)
+                self.assertEqual(second.result(timeout=5), 0, lines_b)
+                self.assertFalse(first.done())
+                self.assertEqual(b.calls, [])
+                self.assertEqual(api.posts(), [])
+            finally:
+                finish.set()
+            self.assertEqual(first.result(timeout=5), 0, lines_a)
+        self.assertEqual(api.posts(), [("post", 1)])
+        self.assertEqual(api.issues[1]["state"], "closed")
+        self.assertIn("from A", api.comments_by[1][0]["body"])
+
+    def test_both_runs_read_unclaimed_before_either_claims(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        class SimultaneousAPI(FakeAPI):
+            def __init__(self):
+                super().__init__()
+                self.gate = threading.Barrier(2, timeout=5)
+                self.write_lock = threading.Lock()
+
+            def post_comment(self, number, body):
+                is_claim = gr.CLAIM_RE.match(body)
+                if is_claim:
+                    self.gate.wait()
+                with self.write_lock:
+                    return super().post_comment(number, body)
+
+        api = SimultaneousAPI()
+        api.add(1)
+        clients = [good("from A"), good("from B")]
+        logs = [[], []]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(gr.run, env(), api=api, client=c, out=log.append)
+                       for c, log in zip(clients, logs)]
+            self.assertEqual([f.result(timeout=10) for f in futures], [0, 0], logs)
+        self.assertEqual(sum(len(c.calls) for c in clients), 1)
+        self.assertEqual(api.posts(), [("post", 1)])
+        self.assertEqual(api.issues[1]["state"], "closed")
 
     def test_a_finished_issue_is_not_answered_twice(self):
         api = FakeAPI()
