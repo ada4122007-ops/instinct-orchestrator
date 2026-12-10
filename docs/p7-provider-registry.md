@@ -33,6 +33,11 @@ retry and backoff policy from P5 applies unchanged: this layer selects, the chai
   its own capacity. *A second endpoint* is a second boundary for the same reason. Naming
   a provider once in `fallback_order` puts every boundary it owns in the chain, in
   configuration order, so a second key is never silently dropped.
+- **Declared values are validated at construction.** `health` is `ok`, `degraded`, `down`
+  or `None`; anything else raises. `allowed_tasks` must be a collection of non-empty task
+  names -- a bare string is refused, because `frozenset("chat")` would quietly become four
+  one-letter tasks. The `make` factory is not part of the connection identity: two entries
+  that agree on everything else collapse to the first, and the first factory is used.
 - **A repeated connection is either identical or refused.** Listing the same boundary
   twice with the same settings collapses to one entry. Listing it twice with different
   models, tasks or limits raises `ProviderError` naming both settings: silently keeping
@@ -65,7 +70,7 @@ retry and backoff policy from P5 applies unchanged: this layer selects, the chai
 
 ## Tests
 
-`tests/test_p7_provider_registry.py` (33, offline): order comes from `fallback_order` and
+`tests/test_p7_provider_registry.py` (36, offline): order comes from `fallback_order` and
 not from configuration order; an enabled provider outside the order is skipped with its
 reason; the intersection filters both ways; a task the consumer may not request is refused
 outright; nothing eligible is an error that names each reason; exclusion keeps its reason
@@ -79,4 +84,6 @@ one endpoint stay one boundary while a second key or endpoint is a second bounda
 rejected key leaves the provider's other connection usable, and excluding a provider name
 takes out all of its boundaries; the same connection listed twice with the same settings
 collapses while two entries that disagree are refused; health updated on one connection
-leaves its sibling alone, and the provider-name form updates both.
+leaves its sibling alone, and the provider-name form updates both; an unknown health state
+and a bare-string or non-name `allowed_tasks` are refused at construction, and a differing
+factory does not make a second connection.
