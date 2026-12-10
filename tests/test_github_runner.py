@@ -59,6 +59,16 @@ class FakeAPI:
         self.comments_by[number].append({"body": body, "id": FakeAPI.next_id})
         return {"id": FakeAPI.next_id}
 
+    def edit_comment(self, comment_id, body):
+        self.calls.append(("edit", comment_id))
+        if getattr(self, "fail_edit", False):
+            raise GitHubError("edit refused", status=500)
+        for n, cs in self.comments_by.items():
+            for c in cs:
+                if c.get("id") == comment_id:
+                    c["body"] = body
+        return {"id": comment_id}
+
     def delete_comment(self, comment_id):
         self.calls.append(("delete", comment_id))
         for n, cs in self.comments_by.items():

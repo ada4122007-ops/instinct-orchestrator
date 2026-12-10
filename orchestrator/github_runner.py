@@ -43,6 +43,7 @@ import re
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import uuid
 import urllib.error
@@ -146,6 +147,10 @@ class GitHubAPI:
     def post_comment(self, number, body):
         return self.request("POST", "/repos/%s/issues/%d/comments" % (self.repo, number), {"body": body})
 
+    def edit_comment(self, comment_id, body):
+        return self.request("PATCH", "/repos/%s/issues/comments/%s" % (self.repo, comment_id),
+                            {"body": body})
+
     def delete_comment(self, comment_id):
         return self.request("DELETE", "/repos/%s/issues/comments/%d" % (self.repo, comment_id))
 
@@ -192,6 +197,9 @@ def settings(env):
         "label": (env.get("TASK_LABEL") or "task").strip(),
         "max_runs": _int_env(env, "ISSUE_MAX_RUNS", 3, 1, 20),
         "claim_ttl_minutes": _int_env(env, "CLAIM_TTL_MINUTES", 20, 1, 240),
+        # 0 means "derive from the TTL": a third of it, never below 30 seconds. A run
+        # that works longer than the TTL has to refresh its claims (see _ClaimKeeper).
+        "claim_renew_seconds": _int_env(env, "CLAIM_RENEW_SECONDS", 0, 0, 3600),
         "retry_cooldown_minutes": _int_env(env, "RETRY_COOLDOWN_MINUTES", 10, 0, 1440),
         "reviewer_model": (env.get("REVIEWER_MODEL") or "").strip(),
         "run_token": _run_token(env),
@@ -280,6 +288,95 @@ def active_claim_owner(comments, number, now, ttl_seconds):
             if int(m.group(1)) == number and now - int(m.group(3)) < ttl_seconds:
                 live.append(m.group(2))
     return live[0] if live else None
+
+
+class _ClaimKeeper:
+    """Keeps this run's claims alive while it works.
+
+    A claim is a comment carrying an expiry instant, and GitHub comments are not a
+    transaction: another run honours a claim only while that instant is in the future.
+    A run that works on an issue for longer than the TTL therefore has to refresh its
+    claim, or the next run reads it as expired and works on the same issue too. The
+    refresh edits the same comment, so the claim keeps its place in the comment order
+    that decides who owns the issue.
+
+    This is a lease, not a lock. GitHub offers no compare-and-set on a comment, so the
+    guarantee is "a live claim is renewed and a lapsed one is not trusted", never
+    "exactly one writer at every instant". Publishing re-checks ownership for the same
+    reason; see _publish.
+    """
+
+    def __init__(self, api, claims, token, ttl_seconds, out, interval=None, clock=time.time):
+        self.api = api
+        self.claims = claims
+        self.token = token
+        self.ttl_seconds = float(ttl_seconds)
+        self.ttl_minutes = max(1, int(round(self.ttl_seconds / 60.0)))
+        self.out = out
+        self.clock = clock
+        default = max(30.0, self.ttl_seconds / 3.0)
+        self.interval = min(float(interval if interval is not None else default), self.ttl_seconds / 2)
+        self.failed = set()   # permanent for this run, protected by claims["lock"]
+        self._stop = threading.Event()
+        self._thread = None
+
+    def start(self):
+        if self._thread is not None or self.interval <= 0:
+            return self
+        self._thread = threading.Thread(target=self._loop, name="claim-keeper", daemon=True)
+        self._thread.start()
+        return self
+
+    def stop(self):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(5)
+            self._thread = None
+
+    def _loop(self):
+        while not self._stop.wait(self.interval):
+            self.renew_once()
+
+    def held(self):
+        with self.claims["lock"]:
+            return [(n, c) for n, c in self.claims["ids"].items()
+                    if n not in self.claims["done"]]
+
+    def renew_once(self):
+        for number, cid in self.held():
+            with self.claims["lock"]:
+                if self._stop.is_set() or number in self.claims["done"] or number in self.failed:
+                    continue
+                try:
+                    comments = self.api.comments(number)
+                    now = self.clock()
+                    # Check our exact comment, not another comment with the same token.
+                    ours = next((c for c in comments if c.get("id") == cid), None)
+                    marker = CLAIM_RE.match((ours or {}).get("body") or "")
+                    if (not marker or int(marker[1]) != number or marker[2] != self.token
+                            or not 0 <= now - int(marker[3]) < self.ttl_seconds
+                            or active_claim_owner(comments, number, now, self.ttl_seconds) != self.token):
+                        raise GitHubError("claim is missing, expired, or no longer owned")
+                    self.api.edit_comment(cid, claim_comment(number, self.token, now, self.ttl_minutes))
+                    # A late acknowledgement is uncertain. Do not publish from this run.
+                    if self.clock() >= int(marker[3]) + self.ttl_seconds:
+                        raise GitHubError("claim renewal was not confirmed before expiry")
+                except Exception as e:
+                    self.failed.add(number)
+                    self.out("issue #%d: claim renewal stopped; result will not be published: %s"
+                             % (number, e))
+
+    def publish(self, number, result, model_name, prior, max_runs, cooldown):
+        # Serialize the local publish gate with renewal. There is still no GitHub
+        # transaction across reading ownership and posting a result.
+        with self.claims["lock"]:
+            self.claims["done"].add(number)
+            if number in self.failed or number not in self.claims["ids"]:
+                self.out("issue #%d: claim not confirmed; nothing posted" % number)
+                return 1
+            return _publish(self.api, number, result, model_name, self.out, prior, max_runs,
+                            cooldown, claim={"token": self.token, "ttl_seconds": self.ttl_seconds,
+                                             "id": self.claims["ids"][number]})
 
 
 def is_retryable(result):
@@ -437,7 +534,7 @@ def pipeline_failed_comment(number, result, cls="terminal", attempt=1, max_runs=
 
 def run(env=None, api=None, client=None, out=print, reviewer_client=None):
     """Returns the process exit code. `api` and `client` are injectable for tests."""
-    claims = {"api": api, "ids": {}}
+    claims = {"api": api, "ids": {}, "done": set(), "lock": threading.Lock()}
     try:
         return _run(env, api, client, out, reviewer_client, claims)
     finally:
@@ -509,17 +606,24 @@ def _run(env, api, client, out, reviewer_client, claims):
             out("issue #%d: another run (%s) is working on it, skipped" % (number, owner))
             continue
         try:
-            api.post_comment(number, claim_comment(number, cfg["run_token"], time.time(), cfg["claim_ttl_minutes"]))
+            posted = api.post_comment(number, claim_comment(
+                number, cfg["run_token"], time.time(), cfg["claim_ttl_minutes"]))
+            cid = (posted or {}).get("id")
+            if not isinstance(cid, int):
+                raise GitHubError("GitHub did not confirm a claim comment ID")
+            claims["ids"][number] = cid
             cms = api.comments(number)
         except GitHubError as e:
-            out("issue #%d: could not post the in-progress note, skipped: %s" % (number, e))
+            claims["done"].add(number)
+            out("issue #%d: could not confirm the in-progress note, skipped: %s" % (number, e))
             errors += 1
             continue
-        mine = [c.get("id") for c in cms if ("run=%s " % cfg["run_token"]) in ((c or {}).get("body") or "")
-                and CLAIM_RE.search(c.get("body") or "")]
-        if mine:
-            claims["ids"][number] = mine[-1]
-        if active_claim_owner(cms, number, time.time(), cfg["claim_ttl_minutes"] * 60) != cfg["run_token"]:
+        now = time.time()
+        ttl = cfg["claim_ttl_minutes"] * 60
+        if (active_claim_owner(cms, number, now, ttl) != cfg["run_token"]
+                or not any(c.get("id") == cid and active_claim_owner([c], number, now, ttl)
+                           == cfg["run_token"] for c in cms)):
+            claims["done"].add(number)  # cleanup still deletes our losing claim
             out("issue #%d: another run claimed it first, skipped" % number)
             continue
         if failures:
@@ -534,6 +638,10 @@ def _run(env, api, client, out, reviewer_client, claims):
         return 1 if errors else 0
 
     run_started = time.monotonic()
+    # The claims posted above expire. This keeps them fresh for as long as the run is
+    # working, so an issue that takes longer than the TTL is not read as unclaimed.
+    keeper = _ClaimKeeper(api, claims, cfg["run_token"], cfg["claim_ttl_minutes"] * 60, out,
+                          interval=cfg["claim_renew_seconds"] or None).start()
     paths0 = dict(REVIEW_PATHS)
     base = tempfile.mkdtemp(prefix="orch-gh-")
     try:
@@ -612,12 +720,13 @@ def _run(env, api, client, out, reviewer_client, claims):
                     continue
                 with open(path) as f:
                     result = json.load(f)
-            errors += _publish(api, number, result, model_name, out, prior[number], cfg["max_runs"],
-                                   cfg["retry_cooldown_minutes"])
+            errors += keeper.publish(number, result, model_name, prior[number], cfg["max_runs"],
+                                     cfg["retry_cooldown_minutes"])
             processed += 1
             if result.get("status") != "completed":
                 failed += 1
     finally:
+        keeper.stop()
         shutil.rmtree(base, ignore_errors=True)
     delta = {k: REVIEW_PATHS[k] - paths0.get(k, 0) for k in ("first", "repair", "unstructured")}
     if sum(delta.values()):
@@ -632,14 +741,30 @@ def _run(env, api, client, out, reviewer_client, claims):
     return 1 if errors else 0
 
 
-def _publish(api, number, result, model_name, out, prior=0, max_runs=1, cooldown=0):
+def _publish(api, number, result, model_name, out, prior=0, max_runs=1, cooldown=0, claim=None):
     """Post the comment, then close if verified. Returns number of errors (0 or 1)."""
     try:
+        cms = api.comments(number)
         # re-check right before writing: never double-post, never double-count an attempt
-        completed, terminal, failures = scan_markers(api.comments(number), number)
+        completed, terminal, failures = scan_markers(cms, number)
         if completed or terminal or failures != prior:
             out("issue #%d: answered or updated concurrently, nothing posted" % number)
             return 0
+        if claim is not None:
+            now = time.time()
+            owner = active_claim_owner(cms, number, now, claim["ttl_seconds"])
+            cid = claim.get("id")
+            exact = (cid is None or any(
+                c.get("id") == cid and active_claim_owner([c], number, now, claim["ttl_seconds"]) == owner
+                for c in cms))
+            if owner != claim["token"] or not exact:
+                # This run no longer owns the issue: another run claimed it after this
+                # one lapsed, or the claim expired and was never refreshed. Publishing
+                # anyway is how one issue ends up with two answers and two attempts
+                # counted, so the result is dropped and the issue left untouched.
+                out("issue #%d: this run no longer holds the claim (%s), nothing posted"
+                    % (number, owner or "no live claim"))
+                return 0
         piped = result.get("mode") == "pipeline"
         # completed is not verified. An answer is only published and the issue only
         # closed when something checked it: the reviewer's parsed verdict for a
