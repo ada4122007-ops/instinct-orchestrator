@@ -33,6 +33,16 @@ retry and backoff policy from P5 applies unchanged: this layer selects, the chai
   its own capacity. *A second endpoint* is a second boundary for the same reason. Naming
   a provider once in `fallback_order` puts every boundary it owns in the chain, in
   configuration order, so a second key is never silently dropped.
+- **A repeated connection is either identical or refused.** Listing the same boundary
+  twice with the same settings collapses to one entry. Listing it twice with different
+  models, tasks or limits raises `ProviderError` naming both settings: silently keeping
+  the first would drop the second entry's models or task list, which is the kind of quiet
+  loss this layer exists to prevent.
+- **Health and capacity move per connection.** `mark_health(entry, state)` and
+  `mark_inflight(entry, n)` update that boundary only; passing a provider name is the
+  explicit bulk form that updates every boundary that provider owns. `is_excluded` answers
+  for the target it is given: an entry asks about its own connection, a name asks whether
+  every one of that provider's connections is out.
 - **A rejected key excludes a connection, not a provider.** `exclude(entry, reason)`
   takes out the boundary whose credential failed; `exclude("provider", reason)` is the
   blunt instrument an operator uses to take the whole provider out. `is_excluded` answers
@@ -55,7 +65,7 @@ retry and backoff policy from P5 applies unchanged: this layer selects, the chai
 
 ## Tests
 
-`tests/test_p7_provider_registry.py` (30, offline): order comes from `fallback_order` and
+`tests/test_p7_provider_registry.py` (33, offline): order comes from `fallback_order` and
 not from configuration order; an enabled provider outside the order is skipped with its
 reason; the intersection filters both ways; a task the consumer may not request is refused
 outright; nothing eligible is an error that names each reason; exclusion keeps its reason
@@ -67,4 +77,6 @@ one is chosen; an entry with no declared capacity is not capped; health and in-f
 counts can be updated in place; an empty `allowed_tasks` allows nothing; more models on
 one endpoint stay one boundary while a second key or endpoint is a second boundary, one
 rejected key leaves the provider's other connection usable, and excluding a provider name
-takes out all of its boundaries.
+takes out all of its boundaries; the same connection listed twice with the same settings
+collapses while two entries that disagree are refused; health updated on one connection
+leaves its sibling alone, and the provider-name form updates both.
