@@ -142,6 +142,14 @@ class TestShutdownPolicy(ProcCase):
         wait_until(lambda: not alive(pid), message="detached worker to finish")
         with open(os.path.join(wd, "result.json")) as f:
             data = json.load(f)
+        # the worker now echoes the spec digest it ran under (specdigest) and names
+        # the attempt the result belongs to (task_id, attempt), so a signed result
+        # cannot be replayed into another attempt; the rest is unchanged
+        echoed = data.pop("spec_digest", None)
+        self.assertIsInstance(echoed, str)
+        self.assertEqual(len(echoed), 64)
+        self.assertEqual(data.pop("task_id"), t.task_id)
+        self.assertEqual(data.pop("attempt"), 1)
         self.assertEqual(data, {"ok": True, "result": {"i": 7}})
         self.assertTrue(os.path.exists(os.path.join(wd, "heartbeat")))
         self.assertTrue(os.path.exists(os.path.join(wd, "spec.json")))
