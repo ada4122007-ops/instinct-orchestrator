@@ -11,9 +11,9 @@ of calls and a bounded amount of time on the whole call, not per provider.
 
 | failure | what happens |
 | --- | --- |
-| 429 with `Retry-After` | wait that window (clamped by `MODEL_RETRY_AFTER_MAX_S`), retry the same entry once, then fall back |
+| 429 with `Retry-After` | wait that window, retry the same entry once, then fall back. A window longer than `MODEL_RETRY_AFTER_MAX_S` is not shortened and not ignored: the provider is left out for the window it asked for and the chain falls over |
 | 429 without a window | no retry; the provider is put in a cooldown and left out of the chain for `MODEL_QUOTA_COOLDOWN_S` |
-| 5xx with `Retry-After` | wait the provider's window, then retry the same entry once; the router never re-asks before a window the provider declared |
+| 5xx with `Retry-After` | wait the provider's window, then retry the same entry once; the router never re-asks before a window the provider declared, and a window it will not wait for leaves that provider out for the window instead of retrying early |
 | 5xx without a window, timeout, unreadable 200 | computed backoff (`base * 2^n`, capped), retry the same entry once, then fall back |
 | 200 with an empty body (`empty_response`) | retry once, then fall back; a separate class from an unreadable body |
 | 404 (model does not exist) | never retried; remembered for the process, as before |
@@ -57,7 +57,31 @@ Two caps apply to the whole `generate()` call:
 | `MODEL_BACKOFF_MAX_S` | 8.0 | ceiling for a computed wait |
 | `MODEL_MAX_ELAPSED_S` | none | wall-clock cap for the whole call |
 | `MODEL_QUOTA_COOLDOWN_S` | 60 | how long a 429 with no window keeps a provider out |
-| `MODEL_RETRY_AFTER_MAX_S` | 120 | a window longer than this is clamped; `0` disables honouring it |
+| `MODEL_RETRY_AFTER_MAX_S` | 120 | the longest provider window this router will wait for. A longer window is never shortened and never ignored: the provider is skipped for the window it asked for. `0` means "never wait" (skip and fall over), not "retry at once"; `none`/unset means no ceiling |
+
+## A window the router will not wait for
+
+A `Retry-After` is the provider's instruction, so the router either obeys it or stays
+away; it never edits it down to something more convenient. When the declared window is
+longer than `MODEL_RETRY_AFTER_MAX_S` (or the ceiling is `0`, meaning this router never
+waits), the entry is not retried at all, the provider is put in a cooldown for the window
+it asked for, and the chain moves to the next provider. That is the difference between an
+operator setting a cap and an operator accidentally turning a rate limit into an instant
+retry loop: the cap decides whether we wait, never whether we wait less.
+
+## Where the one repair attempt lives
+
+`invalid_output_schema` is final for the router: it does not retry the provider and it
+does not walk to another provider, because a different provider answering the same
+question is how fallback becomes a way to shop for a different answer. The one repair
+attempt the contract asks for belongs to whoever asked for the shape, and it is exactly
+one:
+
+- `orchestrator/agent.py` — `_call()` makes one repair call through `_repair()` when the
+  first reply does not parse, records `result["repaired"] = True`, and never loops.
+- `orchestrator/pipeline.py` — `_review()` makes at most one `review-N-repair` call and
+  returns `path` as `first`, `repair` or `unstructured`; an unstructured second reply is
+  reported, not repaired again.
 
 ## The error classes and what the router does with each
 
