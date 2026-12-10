@@ -97,6 +97,49 @@ class MalformedModelOutput(ModelError):
     kind = "malformed_output"
 
 
+class EmptyModelResponse(MalformedModelOutput):
+    """A 200 whose body carries no text at all.
+
+    Its own class because the contract gives it its own row (retry once, then fall back),
+    and because "the provider said nothing" is a different operational story from "the
+    provider said something this client could not read". It still subclasses
+    MalformedModelOutput, so every existing caller that catches the parent keeps working.
+    """
+
+    kind = "empty_response"
+
+
+class ModelForbidden(ModelError):
+    """HTTP 403: a configuration fault on this provider (an IP rule, a model not enabled).
+
+    Not retried, because the request will keep being refused, but the router does move on:
+    another provider may serve the same request, and the refusal has to be surfaced.
+    """
+
+    kind = "forbidden"
+    status = 403
+
+
+class ContentRefusal(ModelError):
+    """The provider refused on policy grounds. A refusal is an answer.
+
+    Final and never routed to another provider: asking a second provider the same question
+    to get a different answer would be using fallback to bypass a policy decision.
+    """
+
+    kind = "content_refusal"
+
+
+class InvalidModelOutputSchema(ModelError):
+    """A usable reply that does not fit the shape the consumer asked for.
+
+    One repair attempt belongs to whoever asked for the shape; the router neither retries
+    the provider nor walks, because another provider would return the same shape problem.
+    """
+
+    kind = "invalid_output_schema"
+
+
 def parse_retry_after(value, *, now=None):
     """A provider's ``Retry-After`` header -> seconds to wait, or None when unusable.
 
@@ -377,10 +420,15 @@ class GeminiModelClient(ModelClient):
             detail = ""
         code = err.code
         window = retry_after_from(err)
-        if code in (401, 403):
+        if code == 401:
             return ModelAuthError(
                 "Gemini rejected the API key from %s (HTTP %d): %s"
                 % (self.key_env, code, detail))
+        if code == 403:
+            e = ModelForbidden(
+                "Gemini refused this request (HTTP %d): %s" % (code, detail))
+            e.status = code
+            return e
         if code == 429:
             e = ModelAPIError("Gemini API error (HTTP %d, quota): %s" % (code, detail), kind="quota")
             e.status = code
@@ -419,7 +467,7 @@ class GeminiModelClient(ModelClient):
                     parts.append(part["text"])
         text = "".join(parts).strip()
         if not text:
-            raise MalformedModelOutput("Gemini reply contained no text parts")
+            raise EmptyModelResponse("Gemini reply contained no text parts")
         return text
 
 
@@ -442,7 +490,15 @@ def _walkable(err):
     an error body, an empty completion or a non-JSON page took every other provider
     down with it. It is the provider's fault, not the request's, so it walks."""
     if isinstance(err, ModelAuthError):
+        # A rejected key is this provider's problem, not the request's. With a chain, the
+        # task must not die because one provider's key is wrong: the provider is dropped
+        # and the next one is asked. It is still never retried, and the router reports it
+        # as a configuration error, including when every provider rejects its key.
+        return True
+    if isinstance(err, (ContentRefusal, InvalidModelOutputSchema)):
         return False
+    if isinstance(err, ModelForbidden):
+        return True
     if getattr(err, "status", None) == 404:
         return True
     if isinstance(err, MalformedModelOutput):
@@ -544,8 +600,10 @@ class OpenAICompatClient(ModelClient):
 
     def _classify(self, code, detail, key, retry_after=None):
         detail = self._scrub(detail, key)[:500]
-        if code in (401, 403):
+        if code == 401:
             e = ModelAuthError("%s rejected the API key (HTTP %d): %s" % (self.provider, code, detail))
+        elif code == 403:
+            e = ModelForbidden("%s refused this request (HTTP %d): %s" % (self.provider, code, detail))
         elif code == 429:
             e = ModelAPIError("%s API error (HTTP %d, quota): %s" % (self.provider, code, detail),
                               kind="quota")
@@ -585,7 +643,7 @@ class OpenAICompatClient(ModelClient):
         if isinstance(content, list):
             content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
         if not isinstance(content, str) or not content.strip():
-            raise MalformedModelOutput("%s reply contained no text" % self.provider)
+            raise EmptyModelResponse("%s reply contained no text" % self.provider)
         return content.strip()
 
 
@@ -664,12 +722,20 @@ class FallbackChain(ModelClient):
             if honoured is None:
                 self._cool_down(entry, policy.quota_cooldown_s)
             return honoured
+        if isinstance(err, ModelAuthError):
+            return None
         if not _walkable(err):
             return None
+        window = getattr(err, "retry_after", None)
         if status is not None and status >= 500:
-            return policy.backoff(retries)
-        if getattr(err, "kind", None) in ("retryable", "timeout", "malformed_output"):
-            return policy.backoff(retries)
+            # A provider that sends a window with a 503 is telling us when to come back;
+            # that beats our own curve, and the router never re-asks before it.
+            honoured = policy.honour(window)
+            return honoured if honoured is not None else policy.backoff(retries)
+        if getattr(err, "kind", None) in ("retryable", "timeout", "malformed_output",
+                                          "empty_response"):
+            honoured = policy.honour(window)
+            return honoured if honoured is not None else policy.backoff(retries)
         return None
 
     @staticmethod
@@ -740,8 +806,13 @@ class FallbackChain(ModelClient):
                 return text
         self._tl.info = {"model": None, "provider": None, "skipped": skipped, "attempts": attempts}
         all404 = bool(errors) and all(getattr(err, "status", None) == 404 for _, err in errors)
-        kind = "permanent" if all404 else "retryable"
         detail = "; ".join("%s: %s" % (m, str(err)[:100].replace("\n", " ")) for m, err in errors)
+        if errors and all(isinstance(err, ModelAuthError) for _, err in errors):
+            # Every provider rejected its credentials: that is one configuration fault, and
+            # it must not read as a generic provider failure. The message names each one.
+            raise ModelAuthError(
+                "every provider rejected its credentials (%d): %s" % (len(errors), detail))
+        kind = "permanent" if all404 else "retryable"
         raise ModelAPIError("all %d model(s) failed: %s" % (len(errors), detail), kind=kind)
 
 
