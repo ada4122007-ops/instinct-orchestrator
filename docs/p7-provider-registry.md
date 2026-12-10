@@ -26,6 +26,17 @@ retry and backoff policy from P5 applies unchanged: this layer selects, the chai
   layer is reviewed.
 - **No real provider is added.** The tests build every entry around a mock; nothing here
   contacts a network or reads a key.
+- **Three different things stay different.** *More models* on one endpoint is the same
+  boundary: models live inside the entry, and a second entry on the same boundary adds
+  nothing. *A second credential* (a different key variable) on the same endpoint is a
+  second boundary on purpose, because it is a second connection with its own health and
+  its own capacity. *A second endpoint* is a second boundary for the same reason. Naming
+  a provider once in `fallback_order` puts every boundary it owns in the chain, in
+  configuration order, so a second key is never silently dropped.
+- **A rejected key excludes a connection, not a provider.** `exclude(entry, reason)`
+  takes out the boundary whose credential failed; `exclude("provider", reason)` is the
+  blunt instrument an operator uses to take the whole provider out. `is_excluded` answers
+  for the target given, so one bad key never hides a working second connection.
 - **Health and capacity are declared, never assumed.** An entry carries `health`
   (`ok` / `degraded` / `down`) and an optional `capacity` with its current `inflight`
   count. An entry that declares nothing has unknown health, and unknown is not available:
@@ -44,7 +55,7 @@ retry and backoff policy from P5 applies unchanged: this layer selects, the chai
 
 ## Tests
 
-`tests/test_p7_provider_registry.py` (25, offline): order comes from `fallback_order` and
+`tests/test_p7_provider_registry.py` (30, offline): order comes from `fallback_order` and
 not from configuration order; an enabled provider outside the order is skipped with its
 reason; the intersection filters both ways; a task the consumer may not request is refused
 outright; nothing eligible is an error that names each reason; exclusion keeps its reason
@@ -53,4 +64,7 @@ failure, and leaves an excluded provider out entirely; two entries on one bounda
 provider while a second base URL or key is a second boundary; unknown health, a down or
 degraded provider and a full connection are each left out with their reason while a free
 one is chosen; an entry with no declared capacity is not capped; health and in-flight
-counts can be updated in place; an empty `allowed_tasks` allows nothing.
+counts can be updated in place; an empty `allowed_tasks` allows nothing; more models on
+one endpoint stay one boundary while a second key or endpoint is a second boundary, one
+rejected key leaves the provider's other connection usable, and excluding a provider name
+takes out all of its boundaries.
