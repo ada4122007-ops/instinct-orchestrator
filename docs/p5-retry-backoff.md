@@ -13,9 +13,15 @@ of calls and a bounded amount of time on the whole call, not per provider.
 | --- | --- |
 | 429 with `Retry-After` | wait that window (clamped by `MODEL_RETRY_AFTER_MAX_S`), retry the same entry once, then fall back |
 | 429 without a window | no retry; the provider is put in a cooldown and left out of the chain for `MODEL_QUOTA_COOLDOWN_S` |
-| 5xx, timeout, unreadable 200 | computed backoff (`base * 2^n`, capped), retry the same entry once, then fall back |
+| 5xx with `Retry-After` | wait the provider's window, then retry the same entry once; the router never re-asks before a window the provider declared |
+| 5xx without a window, timeout, unreadable 200 | computed backoff (`base * 2^n`, capped), retry the same entry once, then fall back |
+| 200 with an empty body (`empty_response`) | retry once, then fall back; a separate class from an unreadable body |
 | 404 (model does not exist) | never retried; remembered for the process, as before |
-| 401/403, 400, a refusal | never retried and never walked to another provider: the request or the key is wrong, and routing a refusal elsewhere would be a policy bypass |
+| 401 | never retried; the provider is dropped and the chain continues, because a bad key on one provider must not kill the task. If every provider rejects its key, the call fails with one configuration error that names each of them |
+| 403 | never retried, but it does fail over: a refusal to serve this caller is that provider's configuration fault, and another provider may serve the request |
+| 400 | final for the request: another provider would reject it the same way |
+| a content refusal | final and never routed elsewhere: asking a second provider the same question to get a different answer would use fallback to bypass a policy decision |
+| an invalid output schema | one repair attempt belongs to whoever asked for the shape; the router neither retries the provider nor walks |
 
 Two caps apply to the whole `generate()` call:
 
@@ -52,6 +58,33 @@ Two caps apply to the whole `generate()` call:
 | `MODEL_MAX_ELAPSED_S` | none | wall-clock cap for the whole call |
 | `MODEL_QUOTA_COOLDOWN_S` | 60 | how long a 429 with no window keeps a provider out |
 | `MODEL_RETRY_AFTER_MAX_S` | 120 | a window longer than this is clamped; `0` disables honouring it |
+
+## The error classes and what the router does with each
+
+| class | retry? | fall over? |
+| --- | --- | --- |
+| `rate_limit` (429 with a window) | once, after the window | yes, after that |
+| `quota_exhausted` (429 without a window) | no | yes; the provider cools down |
+| `server_error` (5xx) | once, after the window or the curve | yes |
+| `timeout` | once, after the curve | yes |
+| `malformed_output` | once | yes |
+| `empty_response` | once | yes |
+| `invalid_output_schema` | no | no (one repair attempt belongs to the consumer) |
+| `content_refusal` | no | no |
+| `bad_request` (400) | no | no |
+| `auth_invalid` (401) | no | yes, and a chain of them ends as one configuration error naming each provider |
+| `forbidden` (403) | no | yes |
+| `not_found` (404, model does not exist) | no | yes, and the model is remembered as dead for the process |
+
+## A test whose expectation changed on purpose
+
+`tests/test_stage7.py` and `tests/test_stage9.py` each had a test asserting that an auth
+failure ended the chain. That encoded single-provider behaviour from before the router
+existed. With a fallback chain, a bad key on one provider must not kill the task, so those
+tests now assert the provider is dropped, never retried, and the next one answers; a new
+test covers the case where every provider rejects its key and the task fails with the
+configuration error. The reason is written in each test as well, so a later reader does
+not read the change as an accident.
 
 ## What this is not
 
