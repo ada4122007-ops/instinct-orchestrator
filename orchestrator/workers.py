@@ -36,6 +36,60 @@ DEFAULT_ENV_ALLOW = ("PATH", "LANG", "LC_ALL", "TZ", "TMPDIR", "PYTHONPATH",
 # tail-capped while the worker runs and again at cleanup; result files above the
 # cap are rejected as malformed_output (workerlib enforces the same cap before
 # writing, so a cooperative worker reports a structured error instead).
+# Resource limits a worker may be given. Off unless configured: an existing
+# deployment keeps exactly the behaviour it has today, and a limit is a deliberate
+# decision about one worker, not a change to everyone.
+try:
+    import resource as _resource
+except ImportError:  # pragma: no cover - non-POSIX
+    _resource = None
+
+LIMIT_NAMES = {
+    "cpu_seconds": "RLIMIT_CPU",
+    "address_space_bytes": "RLIMIT_AS",
+    "file_bytes": "RLIMIT_FSIZE",
+    "open_files": "RLIMIT_NOFILE",
+    "core_bytes": "RLIMIT_CORE",
+}
+
+
+def normalize_limits(limits):
+    """Validate a worker's limit map. Unknown names are refused, not ignored: a typo
+    that silently did nothing would leave a worker unlimited while looking limited."""
+    if limits is None:
+        return {}
+    if not isinstance(limits, dict):
+        raise TypeError("limits must be a mapping of name to positive integer")
+    out = {}
+    for name, value in limits.items():
+        if name not in LIMIT_NAMES:
+            raise ValueError("unknown worker limit %r (known: %s)"
+                             % (name, ", ".join(sorted(LIMIT_NAMES))))
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError("worker limit %r must be a positive integer" % (name,))
+        if _resource is None or not hasattr(_resource, LIMIT_NAMES[name]):
+            raise ValueError("worker limit %r is not supported on this platform" % (name,))
+        out[name] = int(value)
+    return out
+
+
+def _limit_setter(limits):
+    """A callable for the child, run between fork and exec: the limits are in force
+    before the worker's own code starts, so nothing it does escapes them."""
+    if not limits:
+        return None
+
+    def setter():
+        for name, value in limits.items():
+            res = getattr(_resource, LIMIT_NAMES[name])
+            soft, hard = _resource.getrlimit(res)
+            if hard != _resource.RLIM_INFINITY:
+                value = min(value, hard)
+            _resource.setrlimit(res, (value, value))
+
+    return setter
+
+
 DEFAULT_MAX_LOG_BYTES = 1000000
 DEFAULT_MAX_RESULT_BYTES = 8000000
 
@@ -237,7 +291,7 @@ class ProcessRunner(Runner):
     def __init__(self, command, *, env_allow=None, keep_artifacts=False, heartbeat_grace=0.0,
                  max_log_bytes=DEFAULT_MAX_LOG_BYTES, max_result_bytes=DEFAULT_MAX_RESULT_BYTES,
                  auth_key=None, auth_master=None, worker_id=None, secrets=None,
-                 on_secret=None, is_revoked=None, forbid_env=()):
+                 on_secret=None, is_revoked=None, forbid_env=(), limits=None):
         if isinstance(command, str) or not command:
             raise TypeError("command must be a non-empty list")
         self.command = [str(c) for c in command]
@@ -266,6 +320,9 @@ class ProcessRunner(Runner):
         # includes its variable would otherwise hand every worker the one secret all
         # worker keys are derived from.
         self.forbid_env = tuple(forbid_env)
+        # rlimits for the child process. Empty means "no limit", which is what an
+        # existing configuration keeps.
+        self.limits = normalize_limits(limits)
         self.secrets = dict(secrets or {})
         self.on_secret = on_secret
         self._files = {}
@@ -333,9 +390,14 @@ class ProcessRunner(Runner):
         err = open(ctx.stderr_path, "wb")
         self._files[ctx.assignment_id] = (out, err)
         ctx.runner = self
+        kwargs = {}
+        setter = _limit_setter(self.limits)
+        if setter is not None:
+            kwargs["preexec_fn"] = setter
         ctx.proc = subprocess.Popen(
             self.command + [ctx.spec_path], cwd=ctx.workdir, env=self._worker_env(ctx),
-            stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
+            stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True,
+            **kwargs)
         ctx.pid = ctx.proc.pid
 
     def _cap_log(self, path):
