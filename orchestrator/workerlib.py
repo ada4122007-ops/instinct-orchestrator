@@ -60,6 +60,24 @@ def verify(doc, key):
     return hmac.compare_digest(doc["mac"], mac(doc, key))
 
 
+WORKER_KEY_PREFIX = "orch-worker:"
+
+
+def derive_key(master, worker_id):
+    """The signing key of one worker, derived from the operator's master secret.
+
+    One master secret stays in the operator's environment, and each worker process is
+    handed only the key derived for the worker it runs, so holding its key does not let
+    it sign a result as a different worker. The verifier derives the same key from the
+    worker id it dispatched to. Rotating one worker's key is a change of that worker's
+    id or an explicit key of its own; rotating the master rotates every worker at once.
+    """
+    if isinstance(master, str):
+        master = master.encode()
+    return hmac.new(master, (WORKER_KEY_PREFIX + str(worker_id)).encode(),
+                    hashlib.sha256).hexdigest()
+
+
 def load_spec(argv=None):
     argv = sys.argv if argv is None else argv
     if len(argv) < 2:
@@ -89,6 +107,10 @@ def write_result(spec, result, auth_key=None):
         doc["task_id"] = spec["task_id"]
     if spec.get("attempt") is not None:
         doc["attempt"] = spec["attempt"]
+    if spec.get("worker_id"):
+        # Name the worker that ran it, inside the signed document: a result that names
+        # another worker is refused even when its mac is valid for the worker running.
+        doc["worker_id"] = spec["worker_id"]
     if spec.get("spec_digest"):
         # Echo the spec version this result was produced under, so the
         # orchestrator can refuse a result that belongs to another version.
