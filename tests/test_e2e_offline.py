@@ -316,6 +316,10 @@ class HarnessSelfTest(unittest.TestCase):
             self.assertIn("connect", harness._saved,
                           "the entry the rollback could not restore was dropped")
             self.assertEqual([n for n, _ in harness.restore_failures], ["connect"])
+            attached = getattr(caught.exception, "restore_failures", None)
+            self.assertIsNotNone(attached,
+                                 "the restore failure was not reachable from the install error")
+            self.assertEqual([n for n, _ in attached], ["connect"])
         finally:
             socket.socket = original_socket
 
@@ -335,6 +339,10 @@ class HarnessSelfTest(unittest.TestCase):
                 raise body_error
         self.assertIs(caught.exception, body_error)
         self.assertEqual([n for n, _ in harness.restore_failures], ["bogus"])
+        attached = getattr(caught.exception, "restore_failures", None)
+        self.assertIsNotNone(attached,
+                             "the restore failure was not reachable from the body error")
+        self.assertEqual([n for n, _ in attached], ["bogus"])
         self.assertEqual(list(harness._saved), ["bogus"],
                          "the real entry points were not all restored")
 
