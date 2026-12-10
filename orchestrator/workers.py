@@ -237,7 +237,7 @@ class ProcessRunner(Runner):
     def __init__(self, command, *, env_allow=None, keep_artifacts=False, heartbeat_grace=0.0,
                  max_log_bytes=DEFAULT_MAX_LOG_BYTES, max_result_bytes=DEFAULT_MAX_RESULT_BYTES,
                  auth_key=None, auth_master=None, worker_id=None, secrets=None,
-                 on_secret=None):
+                 on_secret=None, is_revoked=None, forbid_env=()):
         if isinstance(command, str) or not command:
             raise TypeError("command must be a non-empty list")
         self.command = [str(c) for c in command]
@@ -257,12 +257,22 @@ class ProcessRunner(Runner):
             self.auth_key = workerlib.derive_key(auth_master, worker_id).encode()
         # name -> path of a file holding the value. Read at dispatch, handed to the child
         # in its environment only: never in the spec, never in a log, never in a payload.
+        # Revocation is P2's decision, asked at the moment a result is accepted, not
+        # only when the worker was registered: a worker revoked while its attempt is
+        # still running must not be able to hand in a result afterwards.
+        self.is_revoked = is_revoked
+        # Variables the operator must not pass through even when the allowlist names
+        # them. The master secret is the case this exists for: an allowlist that
+        # includes its variable would otherwise hand every worker the one secret all
+        # worker keys are derived from.
+        self.forbid_env = tuple(forbid_env)
         self.secrets = dict(secrets or {})
         self.on_secret = on_secret
         self._files = {}
 
     def _env(self):
-        env = {k: os.environ[k] for k in self.env_allow if k in os.environ}
+        env = {k: os.environ[k] for k in self.env_allow
+               if k in os.environ and k not in self.forbid_env}
         env["PYTHONUNBUFFERED"] = "1"
         return env
 
@@ -363,6 +373,15 @@ class ProcessRunner(Runner):
 
     def _read_result(self, ctx, rc):
         ev = {"exit_code": rc, "command": self.command}
+        # Revocation check at acceptance: the worker may have been revoked after it was
+        # dispatched and while its attempt was running. Its key still verifies, so the
+        # signature alone cannot settle this - the registry has to be asked.
+        if self.is_revoked is not None and self.worker_id and self.is_revoked(self.worker_id):
+            return models.RunOutcome(
+                "failed",
+                error="worker %r was revoked; its result is not accepted"
+                      % (self.worker_id,),
+                kind="revoked", evidence=ev, exit_code=rc)
         try:
             with open(ctx.stderr_path, "rb") as f:
                 f.seek(0, os.SEEK_END)
