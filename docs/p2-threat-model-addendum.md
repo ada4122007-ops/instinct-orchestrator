@@ -181,6 +181,32 @@ held them could complete a task by itself, which is the isolation property
 `test_orch_process` asserts. The signed pair `(task_id, attempt)` gives replay
 protection without that authority.
 
+### What the key proves
+
+`ORCH_WORKER_KEY` is handed to the worker process in its environment, and the
+same key is used for every worker that process runs. A signature therefore
+proves possession of that key, not the identity of one particular worker: any
+process holding it can mint a result document, including a result it never
+produced. Two consequences, stated so no reader over-reads the control:
+
+- The mac cannot separate one worker from another when the key is shared. If
+  worker identity has to be provable, the key has to be per worker, and that is a
+  deployment decision, not something this code does.
+- The mac cannot make a lying worker honest. It makes a result tamper-evident in
+  transit and binds it to one attempt; the verifier decides whether the work was
+  done.
+
+### One acceptance per result
+
+A signed result names `(task_id, attempt)`, so it cannot be moved to another
+attempt. The second half of the guarantee is the state machine: `complete()`
+checks the attempt and fence and moves the task out of `running` inside one
+transaction, so a replayed or concurrently delivered result is refused as a
+stale attempt rather than accepted twice. Both halves are tested: the mac breaks
+when a signed document is rebound to another attempt, and a second `complete()`
+with the same attempt and fence raises while the stored result stays the first
+one.
+
 What the signature still cannot do: the worker holds the key, so it can sign a
 document naming the approved digest while having run something else. Identity
 binding removes replay, not forgery. Independent verification remains the
@@ -243,3 +269,22 @@ dispatch is `digest_pinned_legacy_compat`, and the transition from
 with the pinned digest, the prior digest (`null`), the time of the pin, and the
 reason. A legacy pin is never reported as an approved digest, and a task whose
 spec history matters needs re-approval rather than trust in this record.
+
+### The pin is atomic
+
+Two dispatchers can reach the same legacy task at the same instant. Recording
+the digest is therefore a single conditional statement:
+
+    UPDATE orch_tasks SET spec_digest=?, spec_status=?, updated_at=?
+     WHERE task_id=? AND spec_digest IS NULL
+
+SQLite runs it atomically inside the store's write transaction, so the row is
+only written while `spec_digest` is still NULL. Exactly one caller's digest
+lands; every other caller reads that one back and records nothing. Two digests
+cannot be pinned, and the classification travels in the same statement, so a
+pinned task never exists without the status that says what the pin is worth. The
+backfill event is written by the winner only: a loser has nothing new to say.
+
+Tested two ways: the store records the first digest and returns it to the second
+caller, and two threads pinning the same task with different governing fields
+end up with one winner, one stored digest, and both callers holding it.
