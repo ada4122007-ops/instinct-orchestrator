@@ -79,6 +79,20 @@ def _atomic_write(path, obj):
 
 def write_result(spec, result, auth_key=None):
     doc = {"ok": True, "result": result}
+    # Name the attempt this result belongs to: (task_id, attempt) identifies it. Both
+    # fields are inside the signed document, so a signed result cannot be replayed into
+    # another task or into another attempt of the same task: the reader compares them
+    # with the attempt it is finishing and refuses a document naming a different one.
+    # attempt_id and fence stay out of the spec on purpose, so a worker still cannot
+    # complete a task by itself.
+    if spec.get("task_id"):
+        doc["task_id"] = spec["task_id"]
+    if spec.get("attempt") is not None:
+        doc["attempt"] = spec["attempt"]
+    if spec.get("spec_digest"):
+        # Echo the spec version this result was produced under, so the
+        # orchestrator can refuse a result that belongs to another version.
+        doc["spec_digest"] = spec["spec_digest"]
     if auth_key:
         doc = sign(doc, auth_key)
     _atomic_write(spec["result_file"], doc)
