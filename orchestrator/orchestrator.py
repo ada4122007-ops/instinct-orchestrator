@@ -49,7 +49,7 @@ from taskcore import (TaskCore, TaskError, StaleAttempt, IllegalTransition, NotF
                       ValidationError)
 from taskcore import FencingError as CoreFencingError
 
-from . import models, policy, specdigest, workers
+from . import models, policy, redact, specdigest, workers
 from .registry import WorkerRegistry, RegistryError
 from .scheduler import Scheduler
 from .store import (OrchestrationStore, StoreError, DuplicateActiveAssignment,
@@ -246,7 +246,8 @@ class Orchestrator:
                  retry_policy=None, verification=None, quarantine_threshold=3,
                  instance_id=None, workdir=None, poll_interval=0.02,
                  on_progress_stall="record", env_allow=None, keep_artifacts=False,
-                 ownership_ttl=None, allow_spec_command_verifier=False):
+                 ownership_ttl=None, allow_spec_command_verifier=False,
+                 secret_provider=None):
         if isinstance(max_inflight, bool) or not isinstance(max_inflight, int) or max_inflight < 1:
             raise OrchestratorError("max_inflight must be an int >= 1")
         if on_progress_stall not in ("record", "fail"):
@@ -276,6 +277,10 @@ class Orchestrator:
         self.retry_policy = retry_policy or policy.RetryPolicy()
         self.verifier = verification or VerificationEngine()
         self.allow_spec_command_verifier = bool(allow_spec_command_verifier)
+        # Optional callable returning the values that must never be persisted.
+        # The service owns the secret set (redact.env plus values learned at
+        # dispatch); the orchestrator only asks it before a result is stored.
+        self.secret_provider = secret_provider
         if allow_spec_command_verifier:
             self.verifier.allow_spec_command = True
         self.workdir = workdir or tempfile.mkdtemp(prefix="orch-work-")
@@ -541,6 +546,23 @@ class Orchestrator:
     # ------------------------------------------------------------------ #
     # submission
     # ------------------------------------------------------------------ #
+    def _scrub(self, value):
+        """Remove known secret values from a value that is about to be stored.
+
+        The result file is already scrubbed on export; this is the same treatment for
+        the completion record, so a secret in a worker result does not land in the
+        state database or its WAL either. No provider configured means no change.
+        """
+        if self.secret_provider is None:
+            return value
+        try:
+            secrets = self.secret_provider() or []
+        except Exception:
+            return value
+        if not secrets:
+            return value
+        return redact.walk(value, secrets)
+
     def submit(self, payload, *, priority=0, requires=(), depends_on=(), acceptance=None,
                deadline=None, attempt_timeout=None, heartbeat_timeout=None,
                progress_timeout=None, max_attempts=3, on_verification_failure="retry",
@@ -1251,6 +1273,7 @@ class Orchestrator:
                                  detail={"reason": "result/evidence is not JSON-storable",
                                          "result_digest": digest})
                 payload = _json_safe(payload)
+            payload = self._scrub(payload)
             try:
                 self.core.complete(a["task_id"], ctx.attempt_id, ctx.fence,
                                    result=payload, worker=ctx.worker_id)
@@ -1320,7 +1343,8 @@ class Orchestrator:
                             policy=self.retry_policy)
         try:
             self.core.fail(a["task_id"], ctx.attempt_id, ctx.fence,
-                           error="%s: %s" % (kind, error or ""), worker=ctx.worker_id,
+                           error=self._scrub("%s: %s" % (kind, error or "")),
+                           worker=ctx.worker_id,
                            retry=dec.retry)
         except (StaleAttempt, IllegalTransition, NotFound, ValidationError, TaskError) as e:
             self.store.event("stale_failure_rejected", task_id=a["task_id"],
