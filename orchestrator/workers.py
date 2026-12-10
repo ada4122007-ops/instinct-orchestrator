@@ -236,7 +236,8 @@ class ProcessRunner(Runner):
 
     def __init__(self, command, *, env_allow=None, keep_artifacts=False, heartbeat_grace=0.0,
                  max_log_bytes=DEFAULT_MAX_LOG_BYTES, max_result_bytes=DEFAULT_MAX_RESULT_BYTES,
-                 auth_key=None, secrets=None, on_secret=None):
+                 auth_key=None, auth_master=None, worker_id=None, secrets=None,
+                 on_secret=None, is_revoked=None, forbid_env=()):
         if isinstance(command, str) or not command:
             raise TypeError("command must be a non-empty list")
         self.command = [str(c) for c in command]
@@ -246,14 +247,32 @@ class ProcessRunner(Runner):
         self.max_log_bytes = int(max_log_bytes)
         self.max_result_bytes = int(max_result_bytes)
         self.auth_key = auth_key.encode() if isinstance(auth_key, str) else auth_key
+        # One master secret, one key per worker. A worker handed the key derived for
+        # its own id cannot sign a result that verifies for another worker's id, so a
+        # result is attributable to the worker that produced it, not to whoever holds
+        # the shared secret. An explicit auth_key still wins, for a worker whose key is
+        # managed on its own.
+        self.worker_id = worker_id
+        if self.auth_key is None and auth_master and worker_id:
+            self.auth_key = workerlib.derive_key(auth_master, worker_id).encode()
         # name -> path of a file holding the value. Read at dispatch, handed to the child
         # in its environment only: never in the spec, never in a log, never in a payload.
+        # Revocation is P2's decision, asked at the moment a result is accepted, not
+        # only when the worker was registered: a worker revoked while its attempt is
+        # still running must not be able to hand in a result afterwards.
+        self.is_revoked = is_revoked
+        # Variables the operator must not pass through even when the allowlist names
+        # them. The master secret is the case this exists for: an allowlist that
+        # includes its variable would otherwise hand every worker the one secret all
+        # worker keys are derived from.
+        self.forbid_env = tuple(forbid_env)
         self.secrets = dict(secrets or {})
         self.on_secret = on_secret
         self._files = {}
 
     def _env(self):
-        env = {k: os.environ[k] for k in self.env_allow if k in os.environ}
+        env = {k: os.environ[k] for k in self.env_allow
+               if k in os.environ and k not in self.forbid_env}
         env["PYTHONUNBUFFERED"] = "1"
         return env
 
@@ -354,6 +373,15 @@ class ProcessRunner(Runner):
 
     def _read_result(self, ctx, rc):
         ev = {"exit_code": rc, "command": self.command}
+        # Revocation check at acceptance: the worker may have been revoked after it was
+        # dispatched and while its attempt was running. Its key still verifies, so the
+        # signature alone cannot settle this - the registry has to be asked.
+        if self.is_revoked is not None and self.worker_id and self.is_revoked(self.worker_id):
+            return models.RunOutcome(
+                "failed",
+                error="worker %r was revoked; its result is not accepted"
+                      % (self.worker_id,),
+                kind="revoked", evidence=ev, exit_code=rc)
         try:
             with open(ctx.stderr_path, "rb") as f:
                 f.seek(0, os.SEEK_END)
@@ -391,6 +419,12 @@ class ProcessRunner(Runner):
             # same task, cannot be re-presented here: it is refused instead. The pair
             # (task_id, attempt) names the attempt without handing the worker its
             # attempt_id or fence, which would let it complete a task by itself.
+            if self.worker_id and payload.get("worker_id") != self.worker_id:
+                return models.RunOutcome(
+                    "failed",
+                    error="result names worker %r, this attempt ran on %r"
+                          % (payload.get("worker_id"), self.worker_id),
+                    kind="permanent", evidence=ev, exit_code=rc)
             if (payload.get("task_id") != ctx.task_id
                     or payload.get("attempt") != ctx.attempt):
                 return models.RunOutcome(

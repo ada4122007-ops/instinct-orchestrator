@@ -61,6 +61,10 @@ PERMANENT_KINDS = frozenset({
     # A spec that changed between approval and execution is not a transient
     # failure: retrying would execute the changed spec again. See specdigest.
     "spec_digest_mismatch",
+    # A worker whose identity was revoked cannot have its result accepted: the key is
+    # still in its hands, so a late result is exactly what revocation must refuse.
+    # Retrying on the same worker would hand the task back to the revoked identity.
+    "revoked",
 })
 FAILURE_KINDS = RETRYABLE_KINDS | PERMANENT_KINDS
 

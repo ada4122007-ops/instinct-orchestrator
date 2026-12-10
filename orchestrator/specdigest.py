@@ -19,8 +19,52 @@ import math
 GOVERNING = ("acceptance", "requires", "depends_on", "deadline", "attempt_timeout",
              "heartbeat_timeout", "progress_timeout", "max_attempts",
              "on_verification_failure", "max_verification_failures")
+# The task body is hashed as its own key, ahead of the governing fields above.
+PAYLOAD = ("payload",)
 # Fields outside the digest, listed so the exclusion is deliberate and testable.
-NON_GOVERNING = ("task_id", "priority", "created_at", "idem_key", "meta")
+NON_GOVERNING = ("task_id", "priority", "created_at", "idem_key", "meta", "spec_digest")
+
+GOVERNING_REASON = "decides what the worker must do or what counts as acceptable"
+
+# Why each excluded field is excluded, in the words of the module contract above.
+# A field cannot leave the digest by being forgotten: every TaskSpec slot must
+# appear in PAYLOAD, GOVERNING or NON_GOVERNING, and the test suite fails on a
+# slot that appears in none of them (tests/test_p2_digest_field_classification.py).
+NON_GOVERNING_REASONS = {
+    "task_id": "names the row, not the work; the same spec submitted twice is the same spec",
+    "priority": "orders the queue only; a different priority must not invalidate a result",
+    "created_at": "submission bookkeeping, and the trusted clock for the legacy window",
+    "idem_key": "deduplication handle, not a rule the worker runs under",
+    "meta": "bookkeeping that must not reach the worker or any decision",
+    "spec_digest": "the recorded digest itself; hashing it would be self-referential",
+}
+
+
+def classification():
+    """Every field of a task spec, mapped to its role in the digest.
+
+    Returns {field: (role, reason)}, role one of "payload", "governing" or
+    "non_governing". This is the single place the question "does this field enter
+    the digest?" is answered; the test suite checks it against the model itself.
+    """
+    out = {}
+    for name in PAYLOAD:
+        out[name] = ("payload", "the task body, hashed as the 'payload' key")
+    for name in GOVERNING:
+        out[name] = ("governing", GOVERNING_REASON)
+    for name in NON_GOVERNING:
+        out[name] = ("non_governing", NON_GOVERNING_REASONS[name])
+    return out
+
+
+def unclassified(field_names):
+    """Fields with no stated role in the digest, sorted.
+
+    Called with models.TaskSpec.__slots__ by the test suite: a field added to the
+    model without a classification here comes back in this tuple and fails the
+    suite, so a governing field cannot drop out of the digest by being forgotten.
+    """
+    return tuple(sorted(set(field_names) - set(classification())))
 
 # How a task's spec identity came to be pinned. Kept on the task row so the two
 # cases never blur in the store or in an audit query: a task pinned at approval

@@ -150,6 +150,9 @@ class TestShutdownPolicy(ProcCase):
         self.assertEqual(len(echoed), 64)
         self.assertEqual(data.pop("task_id"), t.task_id)
         self.assertEqual(data.pop("attempt"), 1)
+        # the worker also names itself, so a result signed by one worker cannot be
+        # presented as another worker's (worker identity, see workerlib.derive_key)
+        self.assertTrue(data.pop("worker_id"))
         self.assertEqual(data, {"ok": True, "result": {"i": 7}})
         self.assertTrue(os.path.exists(os.path.join(wd, "heartbeat")))
         self.assertTrue(os.path.exists(os.path.join(wd, "spec.json")))

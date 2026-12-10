@@ -89,6 +89,7 @@ DEFAULTS = {
     "shutdown_grace": 10.0, "exit_when_idle": False, "mock_reply": None,
     "mock_delay": 0.0, "gemini_model": None, "gemini_models": None, "max_run_seconds": None,
     "extra_workers": [], "verifiers": [], "analyst": {"enabled": False, "timeout": 45.0},
+    "auth_master_env": None, "revoked_workers": [],
     "effects": {"authorized": []}, "redact": {"env": []},
     "http": {"enabled": False, "host": "127.0.0.1", "port": 8765, "token_env": None},
 }
@@ -319,6 +320,16 @@ def load_config(path_or_dict):
     for k in ("attempt_timeout", "lease_seconds", "poll_interval", "shutdown_grace"):
         if isinstance(cfg[k], bool) or not isinstance(cfg[k], (int, float)) or cfg[k] <= 0:
             raise ConfigError("%s must be a number > 0" % k)
+    if cfg["auth_master_env"] is not None and (
+            not isinstance(cfg["auth_master_env"], str) or not cfg["auth_master_env"]):
+        raise ConfigError("auth_master_env must be an environment variable name")
+    revoked = cfg["revoked_workers"]
+    if revoked is None:
+        revoked = []
+    if not isinstance(revoked, list):
+        raise ConfigError("revoked_workers must be a list of worker ids")
+    # An empty list is the normal case: nothing revoked.
+    cfg["revoked_workers"] = _str_list(revoked, "revoked_workers") if revoked else []
     cfg["extra_workers"] = _extra_workers(cfg["extra_workers"])
     cfg["verifiers"] = _verifiers(cfg["verifiers"])
     cfg["analyst"] = _analyst(cfg["analyst"])
@@ -475,8 +486,28 @@ class Service:
         for i in range(c["workers"]):
             self.orch.register_worker("agent-%d" % i, capabilities=["llm"], max_concurrency=1,
                                       runner=ThreadRunner(worker))
+        master = None
+        if c.get("auth_master_env"):
+            master = (os.environ.get(c["auth_master_env"]) or "").strip()
+            if len(master) < 8:
+                raise ConfigError("%s is missing or shorter than 8 characters"
+                                  % c["auth_master_env"])
+        # The live revocation set. P2 owns it: the runner asks it again when a result
+        # arrives, so revoking a worker also refuses a result already in flight.
+        revoked = self.revoked = set(c["revoked_workers"])
         for w in c["extra_workers"]:
-            kwargs = {}
+            if w["id"] in revoked:
+                # A revoked worker keeps its place in the config but is not registered:
+                # its key buys it no more work, and every other worker is untouched.
+                continue
+            kwargs = {"worker_id": w["id"],
+                      # The secret the worker keys are derived from never reaches a
+                      # worker, not even when an operator allowlists its variable.
+                      "forbid_env": ((c["auth_master_env"],) if c.get("auth_master_env")
+                                     else ()),
+                      # Revocation is checked again when a result arrives, so revoking a
+                      # worker stops a result already in flight, not only future dispatch.
+                      "is_revoked": (lambda wid: wid in self.revoked)}
             if w["env_allow"] is not None:
                 kwargs["env_allow"] = w["env_allow"]
             if w.get("auth_key_env"):
@@ -485,6 +516,8 @@ class Service:
                     raise ConfigError("worker %r: %s is missing or shorter than 8 characters"
                                       % (w["id"], w["auth_key_env"]))
                 kwargs["auth_key"] = key
+            elif master:
+                kwargs["auth_master"] = master
             if w.get("secrets"):
                 kwargs["secrets"] = w["secrets"]
                 kwargs["on_secret"] = self.learn_secret
