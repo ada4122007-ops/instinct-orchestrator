@@ -437,6 +437,30 @@ class OrchestrationStore:
             self._exec("UPDATE orch_tasks SET %s WHERE task_id=?" % q,
                        (*fields.values(), task_id))
 
+    def pin_spec_digest(self, task_id, digest, status):
+        """Record a task's spec digest exactly once, atomically.
+
+        The write is a single conditional UPDATE: the row is only touched while
+        spec_digest is still NULL. Two dispatchers racing on the same legacy task
+        therefore cannot both pin it, and they cannot pin two different digests:
+        SQLite runs the statement atomically inside the store's write transaction,
+        so exactly one caller's digest lands and every other caller reads that one
+        back. The status is written in the same statement, so a pinned task never
+        exists without the classification that says what the pin is worth.
+
+        Returns (digest, won): the digest now recorded, and whether this caller is
+        the one that recorded it. Only the winner should emit the audit event.
+        """
+        with self.tx():
+            cur = self._exec(
+                "UPDATE orch_tasks SET spec_digest=?, spec_status=?, updated_at=? "
+                "WHERE task_id=? AND spec_digest IS NULL",
+                (digest, status, self.clock(), task_id))
+            won = cur.rowcount == 1
+            row = self._exec("SELECT spec_digest FROM orch_tasks WHERE task_id=?",
+                             (task_id,)).fetchone()
+        return (row["spec_digest"] if row is not None else None), won
+
     def ban_worker(self, task_id, worker_id):
         with self.tx():
             r = self._exec("SELECT banned_workers FROM orch_tasks WHERE task_id=?", (task_id,)).fetchone()
