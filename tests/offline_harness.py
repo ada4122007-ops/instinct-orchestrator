@@ -38,16 +38,27 @@ class Offline:
     def __enter__(self):
         if self._saved:
             raise RuntimeError("Offline harness is not re-entrant")
-        for name in self._ENTRY_POINTS:
-            target = socket if name in ("create_connection", "getaddrinfo", "gethostbyname") else socket.socket
-            self._saved[name] = (target, getattr(target, name))
-            setattr(target, name, self._blocked(name))
+        try:
+            for name in self._ENTRY_POINTS:
+                target = socket if name in ("create_connection", "getaddrinfo", "gethostbyname") else socket.socket
+                original = getattr(target, name)
+                self._saved[name] = (target, original)
+                setattr(target, name, self._blocked(name))
+        except BaseException:
+            # A patch that fails part-way must not leave the socket module with some
+            # entry points blocked and no way to lift them: put back everything that
+            # was already replaced, then let the original error through.
+            self._restore()
+            raise
         return self
 
-    def __exit__(self, *exc):
+    def _restore(self):
         for name, (target, original) in self._saved.items():
             setattr(target, name, original)
         self._saved = {}
+
+    def __exit__(self, *exc):
+        self._restore()
         return False
 
     def __bool__(self):
