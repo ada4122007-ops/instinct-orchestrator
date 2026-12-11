@@ -162,8 +162,9 @@ fi
 
 # The job log of a public repository is public: the room's words stay in the state
 # directory, which travels sealed, and only the routing facts are printed here.
+# telegram.log is the front's structured log - one JSON event per line.
 here=$(dirname "$0")
-echo "--- last events of $LOG (no message text) ---"
-tail -n 200 "$LOG" 2>/dev/null | python3 "$here/telegram_room_log_summary.py" 25 || true
+echo "--- last events (no message text) ---"
+tail -n 200 "$STATE_DIR/telegram.log" 2>/dev/null | python3 "$here/telegram_room_log_summary.py" 25 || true
 
 exit "$front_rc"
