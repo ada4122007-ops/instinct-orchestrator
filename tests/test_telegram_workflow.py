@@ -106,6 +106,33 @@ class ScriptTests(unittest.TestCase):
         self.assertIn('"token_env": token_env', text)
         self.assertNotIn('"token":', text)
 
+    def test_the_public_job_log_never_carries_the_rooms_words(self):
+        # The tail of the room log used to go straight to stdout, which on a public
+        # repository means anyone can read what the room said.
+        text = read(RUNNER)
+        self.assertIn("telegram_room_log_summary.py", text)
+        self.assertNotIn('tail -n 25 "$LOG"', text)
+
+    def test_the_log_summary_drops_text_and_keeps_the_message_id(self):
+        sys.path.insert(0, os.path.join(tg_support.REPO, "scripts"))
+        import telegram_room_log_summary as summary
+
+        lines = [
+            '{"event": "sent", "chat_id": -100, "message_id": 94, "text": "private words"}',
+            '{"event": "routed", "kind": "leader", "chat_id": -100, "message_id": 93}',
+            'checkpointing: 4 update(s) this window',
+            '{"event": "failed", "reason": "boom", "trace": "private words"}',
+            'not json at all private words',
+        ]
+        rows = summary.summarise(lines, 25)
+        self.assertEqual([r["event"] for r in rows], ["sent", "routed", "failed"])
+        self.assertEqual(rows[0]["message_id"], 94)
+        for row in rows:
+            for value in row.values():
+                self.assertNotIn("private words", str(value))
+            self.assertNotIn("text", row)
+            self.assertNotIn("trace", row)
+
 
 if __name__ == "__main__":
     unittest.main()
