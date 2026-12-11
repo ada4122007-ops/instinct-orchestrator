@@ -73,6 +73,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install opencode (the room's coding agent)
+        # Best effort: a session without it simply has no worker for the opencode
+        # capability, which the room reports honestly rather than pretending.
+        run: |
+          set +e
+          curl -fsSL https://opencode.ai/install | bash
+          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
+          "$HOME/.opencode/bin/opencode" --version || true
+
       - name: Check the room is configured
         run: |
           set -eu

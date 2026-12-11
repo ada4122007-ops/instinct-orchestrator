@@ -71,11 +71,22 @@ fi
 if [ -z "$SERVICE_CONFIG" ]; then
   SERVICE_CONFIG="$STATE_DIR/service.json"
   python3 - "$STATE_DIR" <<'PY'
-import json, os, sys
+import json, os, shutil, sys
 state = sys.argv[1]
 doc = {"base_dir": os.path.join(state, "data"), "model": "auto", "workers": 1,
        "poll_interval": 0.05, "attempt_timeout": 120, "max_attempts": 3,
        "shutdown_grace": 20, "exit_when_idle": False}
+# opencode runs as a CLI worker on the same checkout, with the model key the room
+# already has. Only registered when the binary is on PATH, so a session without it
+# says "no worker for opencode" instead of queueing work that cannot run.
+if shutil.which("opencode"):
+    doc["extra_workers"] = [{
+        "id": "opencode", "capabilities": ["opencode"],
+        "command": ["python3", "examples/cli_worker.py", "--",
+                    "opencode", "run", "{prompt}"],
+        "env_allow": ["PATH", "HOME", "TMPDIR", "GEMINI_API_KEY", "OPENROUTER_API_KEY"],
+        "timeout": 600,
+    }]
 with open(os.path.join(state, "service.json"), "w", encoding="utf-8") as f:
     json.dump(doc, f, indent=2, sort_keys=True)
 print("wrote", os.path.join(state, "service.json"))

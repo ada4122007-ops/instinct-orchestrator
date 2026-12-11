@@ -38,7 +38,9 @@ class TeamFileTests(unittest.TestCase):
         self.assertTrue(team.get("manus").enabled)
         self.assertFalse(team.get("manus").served)
         self.assertTrue(team.get("opencode").enabled)
-        self.assertFalse(team.get("opencode").served)
+        # opencode has a worker now (examples/cli_worker.py with the opencode CLI),
+        # so it is served; Manus still is not.
+        self.assertTrue(team.get("opencode").served)
         self.assertTrue(team.get("gemini").enabled)
         self.assertTrue(team.get("gemini").served)
 

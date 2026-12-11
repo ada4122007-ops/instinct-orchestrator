@@ -67,13 +67,13 @@
     {
       "handle": "opencode",
       "name": "opencode",
-      "description": "شغل كود على المستودعات (لسه مش متوصل)",
+      "description": "شغل كود على المستودعات: بيشتغل بـopencode على نسخة الشغل",
       "soul": "souls/opencode.md",
       "requires": [
         "opencode"
       ],
       "enabled": true,
-      "served": false
+      "served": true
     }
   ]
 }
