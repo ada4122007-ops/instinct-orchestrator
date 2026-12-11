@@ -1,0 +1,50 @@
+name: bots-health
+# One table: which bot token answers getMe, under which username and id, and which
+# state branch each one has. It prints no token. Run it before blaming a silent bot.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  health:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      TG_GEMINI: ${{ secrets.TELEGRAM_BOT_GEMINI }}
+      TG_PERPLEXITY: ${{ secrets.TELEGRAM_BOT_PERPLEXITY }}
+      TG_CHATGPT: ${{ secrets.TELEGRAM_BOT_CHATGPT }}
+      TG_LEADER: ${{ secrets.TELEGRAM_BOT_LEADER }}
+    steps:
+      - name: Ask each bot who it is
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, urllib.request
+
+          bots = [("gemini", os.environ.get("TG_GEMINI")),
+                  ("perplexity", os.environ.get("TG_PERPLEXITY")),
+                  ("chatgpt", os.environ.get("TG_CHATGPT")),
+                  ("leader", os.environ.get("TG_LEADER"))]
+          for name, token in bots:
+              if not token:
+                  print("%-11s %-24s %-14s %s" % (name, "-", "-", "no token secret yet"))
+                  continue
+              try:
+                  with urllib.request.urlopen(
+                          "https://api.telegram.org/bot%s/getMe" % token, timeout=20) as r:
+                      me = json.loads(r.read().decode())["result"]
+                  print("%-11s %-24s %-14s %s" % (name, "@" + me.get("username", "?"),
+                                                   me.get("id"), "token ok"))
+              except Exception as e:  # noqa: BLE001 - a bad token is the answer
+                  detail = getattr(e, "code", None) or type(e).__name__
+                  print("%-11s %-24s %-14s %s" % (name, "-", "-", "token rejected (%s)" % detail))
+
+          heads = subprocess.run(
+              ["git", "ls-remote", "--heads",
+               "https://github.com/ada4122007-ops/instinct-orchestrator"],
+              capture_output=True, text=True).stdout
+          have = {line.split("refs/heads/")[-1] for line in heads.splitlines()}
+          print()
+          for name, _token in bots:
+              branch = "agent-state-" + name
+              print("%-11s %-24s %s" % (name, branch, "present" if branch in have else "not created yet"))
+          PY
