@@ -227,5 +227,23 @@ class DispatchTests(unittest.TestCase):
         self.assertIn("TASK\nلخص المحاضرة", task["prompt"])
 
 
+class ConfigTests(unittest.TestCase):
+    def test_the_config_accepts_a_skills_directory_and_keeps_it(self):
+        import json
+        from orchestrator.telegram import config as config_mod
+
+        d = tempfile.mkdtemp()
+        try:
+            path = os.path.join(d, "telegram.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"allowed_chats": [-100], "allowed_users": [1],
+                           "roster": tg_support.TEAM, "base_dir": d,
+                           "skills_dir": "tools/skills"}, f)
+            cfg = config_mod.load(path)
+            self.assertEqual(os.path.basename(cfg["skills_dir"]), "skills")
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()
