@@ -158,6 +158,11 @@ class ScheduledWorkflowTests(unittest.TestCase):
     def setUp(self):
         self.text = read(WORKFLOW)
 
+    def test_the_workflow_points_at_a_fresh_sealed_branch(self):
+        # A new branch starts with the sealed snapshot from the first run; the old
+        # plaintext branch is neither read nor written.
+        self.assertIn("STATE_BRANCH: orchestrator-state-sealed", self.text)
+
     def test_the_run_refuses_without_the_state_key(self):
         self.assertIn("ORCH_STATE_KEY is not set", self.text)
         self.assertIn("shorter than 32 characters", self.text)
@@ -166,7 +171,7 @@ class ScheduledWorkflowTests(unittest.TestCase):
         self.assertIn('telegram_state_crypto.sh open "$SEALED/state.tar.gz.enc"', self.text)
 
     def test_plaintext_on_the_branch_is_refused_not_read(self):
-        self.assertIn("still holds plaintext and no sealed snapshot", self.text)
+        self.assertIn("carries no sealed snapshot", self.text)
 
     def test_the_snapshot_is_sealed_before_it_is_committed(self):
         self.assertIn('telegram_state_crypto.sh seal "$STATE_DIR"', self.text)

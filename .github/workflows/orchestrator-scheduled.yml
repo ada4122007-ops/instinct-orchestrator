@@ -1,9 +1,10 @@
 name: orchestrator-scheduled
 # The orchestrator service deployed as a scheduled run, at zero cost.
 # One run = one drain: the service answers everything waiting and exits (exit_when_idle).
-# State (the task database, results and heartbeat) lives on the orchestrator-state branch,
-# restored before the run and saved after it, so a run never depends on the runner keeping
-# anything. The queue is declared in queue/*.json in this repository, and submission is
+# State (the task database, results and heartbeat) lives on the orchestrator-state-sealed
+# branch as a sealed snapshot, restored before the run and saved after it, so a run never
+# depends on the runner keeping anything. The branch is in a public repository, so nothing
+# is ever committed to it in the clear. The queue is declared in queue/*.json in this repository, and submission is
 # idempotent by task id, so a repeated or overlapping run cannot duplicate a task.
 # Full notes and the failure runbook: DEPLOY.md section 10.
 on:
@@ -25,7 +26,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      STATE_BRANCH: orchestrator-state
+      STATE_BRANCH: orchestrator-state-sealed
       MAX_RUN_SECONDS: "600"
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
@@ -43,7 +44,7 @@ jobs:
             exit 1
           fi
           if [ -z "${ORCH_STATE_KEY:-}" ]; then
-            echo "::error::ORCH_STATE_KEY is not set. The state branch is in a public repository and must hold a sealed snapshot. Generate a key with 'openssl rand -base64 32', add it as ORCH_STATE_KEY, and run scripts/orch_state_migrate.sh once."
+            echo "::error::ORCH_STATE_KEY is not set. The state branch is in a public repository and must hold a sealed snapshot. Generate a key with 'openssl rand -base64 32', add it as ORCH_STATE_KEY. Without it the sealed state cannot be read back."
             exit 1
           fi
           if [ ${#ORCH_STATE_KEY} -lt 32 ]; then
@@ -55,7 +56,7 @@ jobs:
       - name: Restore state from ${{ env.STATE_BRANCH }}
         run: |
           set -eu
-          STATE_DIR="$RUNNER_TEMP/orchestrator-state"
+          STATE_DIR="$RUNNER_TEMP/orchestrator-state-sealed"
           echo "STATE_DIR=$STATE_DIR" >> "$GITHUB_ENV"
           echo "CONFIG=$RUNNER_TEMP/config.json" >> "$GITHUB_ENV"
           echo "LOG=$RUNNER_TEMP/service.log" >> "$GITHUB_ENV"
@@ -67,7 +68,7 @@ jobs:
             git show "origin/$STATE_BRANCH:state.tar.gz.enc" > "$SEALED/state.tar.gz.enc" 2>/dev/null || true
             git show "origin/$STATE_BRANCH:state.tar.gz.enc.hmac" > "$SEALED/state.tar.gz.enc.hmac" 2>/dev/null || true
             if [ ! -s "$SEALED/state.tar.gz.enc" ]; then
-              echo "::error::$STATE_BRANCH still holds plaintext and no sealed snapshot. Run scripts/orch_state_migrate.sh once (DRY_RUN=1 first), then re-run this job. Refusing to read or overwrite plaintext state."
+              echo "::error::$STATE_BRANCH carries no sealed snapshot. Refusing to read or overwrite plaintext state: this branch must hold only state.tar.gz.enc and its .hmac. If someone put plaintext there, point STATE_BRANCH at a fresh branch instead."
               exit 1
             fi
             TG_STATE_KEY="$ORCH_STATE_KEY" sh scripts/telegram_state_crypto.sh open "$SEALED/state.tar.gz.enc" "$STATE_DIR"

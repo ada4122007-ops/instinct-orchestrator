@@ -208,43 +208,41 @@ on a machine that stays on is the shape to use.
 
 ### The state branch is sealed
 
-`orchestrator-state` lives in a public repository, so what lands on it is ciphertext:
-`state.tar.gz.enc` (AES-256-CBC, PBKDF2) plus `state.tar.gz.enc.hmac`, sealed and opened
-by `scripts/telegram_state_crypto.sh`. The key is `ORCH_STATE_KEY`, a separate secret from
-the room's `TG_STATE_KEY`: one key for the service's state, one for the room's.
+`orchestrator-state-sealed` lives in a public repository, so what lands on it is
+ciphertext: `state.tar.gz.enc` (AES-256-CBC, PBKDF2) plus `state.tar.gz.enc.hmac`, sealed
+and opened by `scripts/telegram_state_crypto.sh`. The key is the `ORCH_STATE_KEY` secret, a
+separate one from the room's `TG_STATE_KEY`: one key for the service's state, one for the
+room's. Both are set on the repository, and a copy of each is in the owner's vault.
 
 - **No key, no run.** The job stops before it touches state if `ORCH_STATE_KEY` is missing
-  or shorter than 32 characters. Generate it once with `openssl rand -base64 32` and keep
-  it in the vault: without it the state on the branch cannot be read back, by anyone.
+  or shorter than 32 characters. Without the key the state on the branch cannot be read
+  back, by anyone, so it is also the one thing worth keeping somewhere safe.
 - **Plaintext on the branch is refused, not read.** A run that finds the branch without a
-  sealed snapshot fails with an error instead of restoring a plaintext tree or overwriting
-  one. That is what makes the migration below a step you have to take on purpose.
+  sealed snapshot fails with an error instead of restoring or overwriting a plaintext tree.
 - **Results leave the runner sealed too.** Artifacts of a public repository are readable by
   anyone who can read the repository, so `data/results` is sealed into `results.tar.gz.enc`
   before upload. `service.log` is still uploaded as text; the run checks it for every key
   first.
 
-As of 2026-12-11 the migration itself has **not been run against the real branch**: it was
-tested end to end against a copy (8 files, 231 KB of plaintext, sealed, opened back
-byte-identical, plaintext gone from the tip) and is waiting on the owner's go-ahead,
-because it is a force-push to his branch. The script to run is:
+**The branch is new and starts empty.** The first run of this workflow creates it with a
+sealed snapshot of an empty state and fills it from there. The older `orchestrator-state`
+branch, which held `data/db/state.db` and the results in the clear, is not read and not
+written by this workflow; its only content was three arithmetic smoke tasks, so nothing is
+lost by leaving it behind. Deleting that branch is a one-line change on the repository and
+is the owner's call.
 
-    # against a clone that has the state branch fetched
-    REPO=/srv/orchestrator/app DRY_RUN=1 ORCH_STATE_KEY=... sh scripts/orch_state_migrate.sh
-    REPO=/srv/orchestrator/app ORCH_STATE_KEY=... sh scripts/orch_state_migrate.sh
+`scripts/orch_state_migrate.sh` is kept as a tool, not as a step: if a branch with real
+state ever turns up in plaintext, it seals the branch, opens the sealed copy into a second
+directory, compares it file by file with the original, and only then force-pushes a commit
+whose tree holds the two sealed files. Any difference stops it before the push. `DRY_RUN=1`
+does everything except the push. Tested end to end on a copy of the old branch (8 files,
+231 KB, sealed to 26 KB, opened back byte-identical); it has never been run against a real
+branch.
 
-It reads the branch, seals it, opens the sealed copy into a second directory and compares
-it file by file with the original, and only then force-pushes a commit whose tree holds the
-two sealed files and nothing else. Any difference stops it before the push.
-
-Two limits worth stating plainly:
-
-- **The old plaintext commit stays reachable by its SHA** in the repository until GitHub
-  garbage-collects it, even though the branch no longer points at it. Removing it entirely
-  means rewriting history or starting a fresh branch name; that is a separate decision.
-- **Enabling the seal is an ordered change.** Set `ORCH_STATE_KEY`, run the migration, and
-  only then merge the workflow that requires it. Merging first stops the hourly run, on
-  purpose, until the first two steps happen.
+One limit worth stating plainly: a force-push or a deleted branch leaves the old commit
+reachable by its SHA until GitHub garbage-collects it. Removing it entirely means rewriting
+history or starting from a new branch name, which is what the sealed branch does for
+everything from here on.
 
 ## 11. The Telegram room
 
