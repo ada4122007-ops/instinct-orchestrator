@@ -57,7 +57,7 @@ class TeamFileTests(unittest.TestCase):
     def test_describe_names_every_agent_and_flags_the_absent_ones(self):
         team = roster_mod.load(tg_support.TEAM)
         text = team.describe()
-        for handle in ("leader", "gemini", "chatgpt", "research", "manus"):
+        for handle in ("leader", "gemini", "chatgpt", "perplexity", "manus"):
             self.assertIn("@" + handle, text)
         self.assertIn("مش متوصل", text)
         # an agent nobody serves is flagged, with the capability it needs

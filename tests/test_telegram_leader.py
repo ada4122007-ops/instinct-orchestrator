@@ -29,8 +29,8 @@ class ParseTests(unittest.TestCase):
         self.assertEqual((d.action, d.agent, d.prompt), ("dispatch", "gemini", "لخص المحاضرة"))
 
     def test_a_fenced_json_reply_is_accepted(self):
-        raw = '```json\n{"action": "dispatch", "agent": "research", "prompt": "دوّر"}\n```'
-        self.assertEqual(self.parse(raw).agent, "research")
+        raw = '```json\n{"action": "dispatch", "agent": "perplexity", "prompt": "دوّر"}\n```'
+        self.assertEqual(self.parse(raw).agent, "perplexity")
 
     def test_prose_is_not_a_decision(self):
         with self.assertRaises(leader_mod.LeaderError):
@@ -97,10 +97,10 @@ class LeaderTests(unittest.TestCase):
 
         def generate(prompt):
             calls.append(prompt)
-            return json.dumps({"action": "dispatch", "agent": "research", "prompt": "دوّر"})
+            return json.dumps({"action": "dispatch", "agent": "perplexity", "prompt": "دوّر"})
 
         d = self.leader(generate).decide("دوّر على حكم")
-        self.assertEqual((d.agent, d.prompt), ("research", "دوّر"))
+        self.assertEqual((d.agent, d.prompt), ("perplexity", "دوّر"))
         self.assertFalse(d.note)
         self.assertIn("دوّر على حكم", calls[0])
 

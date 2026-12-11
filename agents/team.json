@@ -39,16 +39,18 @@
       "max_attempts": 1
     },
     {
-      "handle": "research",
-      "name": "الباحث",
+      "handle": "perplexity",
+      "name": "Perplexity",
       "description": "بحث بمصادر: يجيب الروابط والاقتباس، ومش بيخمّن",
-      "soul": "souls/research.md",
+      "soul": "souls/perplexity.md",
       "requires": [
         "llm"
       ],
       "aliases": [
-        "بحث",
-        "researcher"
+        "perplexity",
+        "research",
+        "researcher",
+        "بحث"
       ]
     },
     {

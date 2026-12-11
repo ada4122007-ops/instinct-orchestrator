@@ -105,13 +105,13 @@ class DispatchTests(Base):
 
     def test_two_mentions_are_two_tasks(self):
         self.make()
-        self.say("@gemini لخص @research دوّر")
+        self.say("@gemini لخص @perplexity دوّر")
         self.assertEqual(len(self.queue.tasks), 2)
         agents = sorted(t["requires"][0] for t in self.queue.tasks.values())
         self.assertEqual(agents, ["llm", "llm"])
         ids = list(self.queue.tasks)
         self.assertTrue(any(i.endswith("_gemini") for i in ids))
-        self.assertTrue(any(i.endswith("_research") for i in ids))
+        self.assertTrue(any(i.endswith("_perplexity") for i in ids))
 
     def test_an_agent_with_no_worker_is_named_and_nothing_is_queued(self):
         # Manus is in the roster (enabled) but no worker serves "manus": the room
@@ -175,10 +175,10 @@ class GuardTests(Base):
         self.assertEqual(self.api.sent, [])
 
     def test_a_reply_to_the_bot_reaches_the_leader(self):
-        self.make(generate=dispatch_to("research"))
+        self.make(generate=dispatch_to("perplexity"))
         self.say("دوّر على حكم", reply_to_bot=True)
         task_id, task = self.queue.last_task()
-        self.assertTrue(task_id.endswith("_research"))
+        self.assertTrue(task_id.endswith("_perplexity"))
         self.assertIn("المهمة", task["prompt"])
 
     def test_a_private_chat_works_without_a_mention(self):
@@ -201,10 +201,10 @@ class LeaderTests(Base):
         self.assertIn("القائد مش قادر", self.api.sent[0]["text"])
 
     def test_the_leader_picks_the_agent_it_names(self):
-        self.make(generate=dispatch_to("research"))
+        self.make(generate=dispatch_to("perplexity"))
         self.say("دوّر على حكم الشريعة في البيتكوين", reply_to_bot=True)
         task_id, _ = self.queue.last_task()
-        self.assertTrue(task_id.endswith("_research"))
+        self.assertTrue(task_id.endswith("_perplexity"))
 
 
 class EffectTests(Base):

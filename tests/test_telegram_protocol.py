@@ -148,9 +148,9 @@ class MentionTests(Base):
         self.assertEqual(self.route("@GEMINI لخص").agents, ["gemini"])
 
     def test_two_mentions_are_two_tasks(self):
-        r = self.route("@gemini لخص @research دوّر على المصدر")
+        r = self.route("@gemini لخص @perplexity دوّر على المصدر")
         self.assertEqual(r.kind, protocol.KIND_FANOUT)
-        self.assertEqual(sorted(r.agents), ["gemini", "research"])
+        self.assertEqual(sorted(r.agents), ["gemini", "perplexity"])
         self.assertNotIn("@", r.text)
 
     def test_the_same_agent_twice_is_one_task(self):

@@ -29,7 +29,7 @@ Three things make it a room rather than a chat box:
 | the message | what happens |
 | --- | --- |
 | `@gemini لخص المحاضرة` | one task for gemini, ack, then its verified answer |
-| `@gemini ... @research ...` | one task per mentioned agent (fan-out) |
+| `@gemini ... @perplexity ...` | one task per mentioned agent (fan-out) |
 | `/task @gemini ...` | same as a mention, without the leader's judgement |
 | `@<the room's bot> إيه أخبار الطابور؟` | the leader answers, or dispatches |
 | a reply to the bot | the leader, without needing a mention |
