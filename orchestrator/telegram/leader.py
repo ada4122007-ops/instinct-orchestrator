@@ -177,7 +177,7 @@ def _agent(value, roster, default_agent):
     agent = roster.get(handle)
     if agent is None or agent.is_leader:
         raise LeaderError("no usable agent %r" % (value,))
-    if not agent.enabled:
+    if not agent.enabled or not getattr(agent, "served", True):
         raise LeaderError("%s is not connected" % agent.mention)
     return agent.handle
 
@@ -224,7 +224,7 @@ class Leader(object):
 
     def _fallback(self, text, why):
         agent = self.roster.get(self.default_agent)
-        if agent is None or not agent.enabled:
+        if agent is None or not agent.enabled or not getattr(agent, "served", True):
             return Decision("reply", reply="مفيش وكيل متوصل أستلم بيه المهمة دلوقتي.",
                             note=why)
         return Decision("dispatch", agent=agent.handle, prompt=text, note=why)
@@ -232,6 +232,6 @@ class Leader(object):
 
 def _first_enabled(roster):
     for agent in roster.agents.values():
-        if agent.enabled and not agent.is_leader:
+        if agent.enabled and getattr(agent, "served", True) and not agent.is_leader:
             return agent.handle
     return None

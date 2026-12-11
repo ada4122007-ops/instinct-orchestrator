@@ -115,7 +115,9 @@ class LeaderTests(unittest.TestCase):
         prompt = calls[0]
         self.assertIn("leader", prompt.lower())
         self.assertIn("@gemini", prompt)
-        self.assertNotIn("@manus", prompt)   # an unavailable agent is not offered
+        # manus is offered only with the plain truth that nothing serves it yet
+        self.assertIn("@manus", prompt)
+        self.assertIn("مش متوصل", prompt)
 
     def test_a_model_that_raises_falls_back_and_reports_it(self):
         def generate(prompt):

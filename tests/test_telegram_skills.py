@@ -29,6 +29,8 @@ WANTED = [
     "gamma", "cursor", "elevenlabs", "n8n", "make",
     # added after the keys were tested: the voice path the room can actually run
     "groq-whisper", "groq-tts",
+    # added 2026-12-11 after testing the free alternatives for real
+    "edge-tts", "github-models", "mistral", "cerebras", "deepseek",
 ]
 
 
@@ -51,7 +53,7 @@ class DirectoryTests(unittest.TestCase):
         ready = sorted(s.id for s in self.skills if s.status == "ready")
         # Gemini is the room's own model and Groq's Whisper is the one other key that
         # answers today. Nothing else has a working key, and no file may claim it does.
-        self.assertEqual(ready, ["gemini", "groq-whisper"])
+        self.assertEqual(ready, ["edge-tts", "gemini", "groq-whisper"])
 
     def test_a_tool_that_needs_a_key_says_so_and_names_it(self):
         for skill in self.skills:

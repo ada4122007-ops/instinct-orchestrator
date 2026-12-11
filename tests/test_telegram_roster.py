@@ -32,10 +32,15 @@ class TeamFileTests(unittest.TestCase):
         self.assertEqual(team.get("chatgpt").requires, ["chatgpt"])
 
     def test_an_agent_without_a_worker_is_marked_unavailable(self):
+        # Listed in the room (the owner asked for them), but nothing serves their
+        # capability, so they are flagged rather than presented as working.
         team = roster_mod.load(tg_support.TEAM)
-        self.assertFalse(team.get("manus").enabled)
-        self.assertFalse(team.get("opencode").enabled)
+        self.assertTrue(team.get("manus").enabled)
+        self.assertFalse(team.get("manus").served)
+        self.assertTrue(team.get("opencode").enabled)
+        self.assertFalse(team.get("opencode").served)
         self.assertTrue(team.get("gemini").enabled)
+        self.assertTrue(team.get("gemini").served)
 
     def test_the_soul_is_read_from_disk(self):
         team = roster_mod.load(tg_support.TEAM)
