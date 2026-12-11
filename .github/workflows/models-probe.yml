@@ -68,4 +68,4 @@ jobs:
                                    "max_tokens": 5})
               print("inference status:", status)
               print("inference body (first 600):", body[:600])
-PY
+          PY

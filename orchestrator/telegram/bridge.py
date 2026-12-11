@@ -285,6 +285,14 @@ class Bridge(object):
                       "%s مش متوصل دلوقتي (محتاج worker بالقدرة %s)."
                       % (agent.mention, ", ".join(agent.requires)), incoming.message_id)
             return None
+        if not getattr(agent, "served", True):
+            # In the roster, no worker behind it. Say that plainly rather than
+            # queueing a task nobody will ever pick up.
+            self._say(incoming.chat_id,
+                      "%s متسجل في الفريق لكن مفيش worker بيخدم قدرته (%s) لسه،"
+                      " فمش بينفّذ حاليًا."
+                      % (agent.mention, ", ".join(agent.requires)), incoming.message_id)
+            return None
         text = (text or "").strip()
         if not text:
             self._say(incoming.chat_id, "المهمة فاضية.", incoming.message_id)

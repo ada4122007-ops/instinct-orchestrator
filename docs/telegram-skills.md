@@ -126,3 +126,8 @@ before buying a voice subscription.
 
 So transcription is live today and speech is one click away, with no subscription either
 way. The click is the owner's: nothing here accepts terms on his behalf.
+
+**Voice / TTS.** `edge-tts` is the default for Arabic voice: free, no key, and the
+tested `ar-EG-ShakirNeural` produced a real 5.59 s MP3 on 2026-12-11. Groq TTS is a
+fallback only - it still answers 400 `model_terms_required`, so it is not the base
+for voice in the room.

@@ -23,11 +23,11 @@ class RosterError(ValueError):
 
 class Agent(object):
     __slots__ = ("handle", "name", "description", "requires", "soul", "enabled",
-                 "aliases", "is_leader", "max_attempts", "timeout")
+                 "aliases", "is_leader", "max_attempts", "timeout", "served")
 
     def __init__(self, handle, name, description="", requires=("llm",), soul=None,
                  enabled=True, aliases=(), is_leader=False, max_attempts=None,
-                 timeout=None):
+                 timeout=None, served=True):
         self.handle = handle
         self.name = name
         self.description = description
@@ -38,6 +38,10 @@ class Agent(object):
         self.is_leader = bool(is_leader)
         self.max_attempts = max_attempts
         self.timeout = timeout
+        # False means: the agent is in the roster, but no worker serves its
+        # capability yet. The front says so plainly instead of queueing work
+        # nobody will ever run.
+        self.served = bool(served)
 
     @property
     def mention(self):
@@ -188,6 +192,7 @@ def load(path, base_dir=None):
             is_leader=(i == 0),
             max_attempts=attempts,
             timeout=float(timeout) if timeout is not None else None,
+            served=bool(item.get("served", True)),
         ))
     roster = Roster(agents, leader_handle=agents[0].handle, source=path)
     roster.base_dir = base
