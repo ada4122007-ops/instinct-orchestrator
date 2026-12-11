@@ -15,7 +15,11 @@ set -eu
 
 STATE_DIR=${STATE_DIR:?set STATE_DIR to the data directory the runs share}
 FRONT_CONFIG=${FRONT_CONFIG:-}
-BUDGET_SECONDS=${BUDGET_SECONDS:-1500}
+# A session, not a window: the front polls continuously for this long and the job that
+# hosts it has a timeout a little beyond it, so the session always ends on its own terms.
+SESSION_SECONDS=${SESSION_SECONDS:-19800}      # 5h30m, under the job's 340-minute timeout
+CHECKPOINT_EVERY=${CHECKPOINT_EVERY:-300}      # a state checkpoint every 5 minutes
+CHECKPOINT_CMD=${CHECKPOINT_CMD:-}             # scripts/telegram_room_checkpoint.sh
 SERVICE_CONFIG=${SERVICE_CONFIG:-}
 ROSTER=${ROSTER:-agents/team.json}
 TG_ALLOWED_CHATS=${TG_ALLOWED_CHATS:?set TG_ALLOWED_CHATS to the room id(s), comma separated}
@@ -83,31 +87,80 @@ python3 -m orchestrator.service "$SERVICE_CONFIG" >>"$LOG" 2>&1 &
 SERVICE_PID=$!
 echo "service started pid $SERVICE_PID, log $LOG"
 
-cleanup() {
-  if kill -0 "$SERVICE_PID" 2>/dev/null; then
+front_pid=""
+cp_pid=""
+interrupted=0
+
+stop_service() {
+  if [ -n "$SERVICE_PID" ] && kill -0 "$SERVICE_PID" 2>/dev/null; then
     kill -TERM "$SERVICE_PID" 2>/dev/null || true
-    wait "$SERVICE_PID" || true
+    wait "$SERVICE_PID" 2>/dev/null || true
   fi
 }
-trap cleanup EXIT INT TERM
 
-# The front owns the run's clock: it polls until the budget is spent, then exits.
-front_rc=0
+stop_front() {
+  # The front handles SIGTERM itself: it stops polling, saves the offset and the pending
+  # list, and exits. Give it that time before taking it down.
+  if [ -n "$front_pid" ] && kill -0 "$front_pid" 2>/dev/null; then
+    kill -TERM "$front_pid" 2>/dev/null || true
+    i=0
+    while [ $i -lt 30 ] && kill -0 "$front_pid" 2>/dev/null; do
+      sleep 1
+      i=$((i + 1))
+    done
+    kill -KILL "$front_pid" 2>/dev/null || true
+  fi
+}
+
+on_signal() {
+  # A cancelled or timed-out job sends TERM. Stop the poller, then let the normal path
+  # below checkpoint and exit 0 - a killed session should not look like a failed one.
+  interrupted=1
+  echo "signal received: stopping the session cleanly"
+  stop_front
+}
+
+trap on_signal TERM INT
+trap 'stop_service; [ -n "$cp_pid" ] && kill "$cp_pid" 2>/dev/null || true' EXIT
+
+# The front polls continuously for the whole session.
 python3 -m orchestrator.telegram --config "$FRONT_CONFIG" \
-    --budget-seconds "$BUDGET_SECONDS" >>"$LOG" 2>&1 || front_rc=$?
-echo "front exited rc=$front_rc after ${BUDGET_SECONDS}s"
+    --budget-seconds "$SESSION_SECONDS" >>"$LOG" 2>&1 &
+front_pid=$!
+echo "front started pid $front_pid, session ${SESSION_SECONDS}s"
 
-cleanup
+# A checkpoint every few minutes, so a job that dies takes minutes with it rather than
+# the session's offset and pending work.
+if [ -n "$CHECKPOINT_CMD" ] && [ "$CHECKPOINT_EVERY" -gt 0 ]; then
+  (
+    while kill -0 "$front_pid" 2>/dev/null; do
+      sleep "$CHECKPOINT_EVERY"
+      kill -0 "$front_pid" 2>/dev/null || break
+      sh -c "$CHECKPOINT_CMD" >>"$LOG" 2>&1 || echo "periodic checkpoint failed" >>"$LOG"
+    done
+  ) &
+  cp_pid=$!
+fi
+
+front_rc=0
+wait "$front_pid" || front_rc=$?
+[ "$interrupted" = "1" ] && front_rc=0
+echo "front exited rc=$front_rc"
+
+stop_front
+stop_service
+[ -n "$cp_pid" ] && kill "$cp_pid" 2>/dev/null || true
 trap - EXIT INT TERM
 
 # Fold the write-ahead log in and verify the database before anyone saves it.
 python3 -m orchestrator.actions_run checkpoint --state "$STATE_DIR" || true
 
+# The last checkpoint of the session: the state the next one restores.
+if [ -n "$CHECKPOINT_CMD" ]; then
+  FINAL=1 sh -c "$CHECKPOINT_CMD" >>"$LOG" 2>&1 || echo "final checkpoint failed" >&2
+fi
+
 echo "--- tail of $LOG ---"
 tail -n 25 "$LOG" || true
 
-if [ "$front_rc" != "0" ]; then
-  echo "the front exited $front_rc" >&2
-  exit "$front_rc"
-fi
-exit 0
+exit "$front_rc"

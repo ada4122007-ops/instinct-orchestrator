@@ -34,8 +34,13 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("shorter than 32 characters", self.text)
 
     def test_the_snapshot_is_sealed_before_it_is_committed(self):
-        self.assertIn('telegram_state_crypto.sh seal "$STATE_DIR"', self.text)
-        self.assertIn('--work-tree="$SEALED"', self.text)
+        # Sealing moved into the checkpoint script, which both the session and the end
+        # of the run call; the workflow must not commit a plaintext tree itself.
+        self.assertIn("CHECKPOINT_CMD", self.text)
+        checkpoint = read(os.path.join(tg_support.REPO, "scripts",
+                                       "telegram_room_checkpoint.sh"))
+        self.assertIn('sh "$CRYPTO" seal', checkpoint)
+        self.assertIn('git --work-tree="$work" add state.tar.gz.enc', checkpoint)
 
     def test_restoring_goes_through_the_same_script(self):
         self.assertIn('telegram_state_crypto.sh open', self.text)
@@ -47,17 +52,19 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("group: telegram-room", self.text)
         self.assertIn("cancel-in-progress: false", self.text)
 
-    def test_the_window_is_as_short_as_the_platform_allows(self):
-        # 5 minutes is GitHub's minimum cron interval; the window has to end inside it.
-        self.assertIn('cron: "*/5 * * * *"', self.text)
-        self.assertIn("budget_seconds", self.text)
-        self.assertIn('default: "280"', self.text)
-        self.assertIn("timeout-minutes: 15", self.text)
+    def test_it_is_one_long_session_per_six_hours(self):
+        # GitHub's scheduler delivers ticks minutes late, so a short window on a tight
+        # cron answers late or not at all; one long session does not depend on the cron.
+        self.assertIn('cron: "0 */6 * * *"', self.text)
+        self.assertIn("timeout-minutes: 340", self.text)
+        self.assertIn("session_seconds", self.text)
+        self.assertIn('default: "19800"', self.text)
 
-    def test_an_idle_window_does_not_commit_state(self):
-        self.assertIn("steps.ckpt.outputs.save == '1'", self.text)
-        self.assertIn("GITHUB_RUN_NUMBER % 3", self.text)
-        self.assertIn("nothing happened in this window", self.text)
+    def test_the_session_checkpoints_itself_while_it_runs(self):
+        self.assertIn("CHECKPOINT_EVERY", self.text)
+        self.assertIn("CHECKPOINT_CMD", self.text)
+        self.assertIn("telegram_room_checkpoint.sh", self.text)
+        self.assertNotIn("steps.ckpt.outputs.save", self.text)
 
     def test_the_key_is_a_secret_and_the_room_id_is_a_variable(self):
         self.assertIn("secrets.TG_STATE_KEY", self.text)
@@ -69,6 +76,18 @@ class WorkflowTests(unittest.TestCase):
 
 
 class ScriptTests(unittest.TestCase):
+    def test_the_run_script_handles_a_kill_cleanly(self):
+        text = read(RUNNER)
+        self.assertIn("trap on_signal TERM INT", text)
+        self.assertIn("interrupted=1", text)
+        self.assertIn("FINAL=1", text)          # the last checkpoint is a clean one
+
+    def test_the_checkpoint_script_refuses_without_a_key(self):
+        text = read(os.path.join(tg_support.REPO, "scripts",
+                                 "telegram_room_checkpoint.sh"))
+        self.assertIn("TG_STATE_KEY is not set", text)
+        self.assertIn("git push --force", text)
+
     def test_the_crypto_script_is_executable(self):
         mode = os.stat(CRYPTO).st_mode
         self.assertTrue(mode & stat.S_IXUSR)

@@ -12,28 +12,32 @@ name: telegram-room
 # runner keeping anything.
 on:
   schedule:
-    # Every 5 minutes - the shortest interval GitHub accepts for a schedule - with a
-    # window that ends before the next one is due. The gap between windows is the only
-    # time the room cannot answer in, so it is kept as small as the platform allows.
-    - cron: "*/5 * * * *"
+    # A session every six hours, each one polling for five and a half hours. One long
+    # job instead of many short ones, because GitHub's scheduler delivers ticks minutes
+    # late - often more than the tick interval itself - so a short window on a tight
+    # cron answers late or not at all.
+    - cron: "0 */6 * * *"
   workflow_dispatch:
     inputs:
-      budget_seconds:
-        description: "How long this run polls (default 280)"
+      session_seconds:
+        description: "How long this session polls (default 19800 = 5h30m)"
         required: false
-        default: "280"
+        default: "19800"
 permissions:
   contents: write
 concurrency:
-  # One poller on one token, always: a run that arrives while the previous window is
-  # still going waits rather than overlapping, and GitHub keeps only the newest waiting
-  # run, so a tick with nowhere to go is dropped quietly instead of stacked.
+  # One poller on one token, always: a session that is still running makes the next one
+  # wait, and GitHub keeps only the newest waiting run, so a tick with nowhere to go is
+  # dropped quietly instead of stacking. The token guard is the second lock, for a poller
+  # this group cannot see.
   group: telegram-room
   cancel-in-progress: false
 jobs:
   room:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # The session itself is 5h30m; the job is ten minutes longer so the front always
+    # ends on its own clock and the last checkpoint is a clean one.
+    timeout-minutes: 340
     env:
       STATE_BRANCH: telegram-state
       # Optional: keep the state in a private repository instead of a branch here.
@@ -44,7 +48,12 @@ jobs:
       # The snapshot is sealed with this before it lands on a branch anyone can read.
       # Generate once with: openssl rand -base64 32
       TG_STATE_KEY: ${{ secrets.TG_STATE_KEY }}
-      BUDGET_SECONDS: ${{ github.event.inputs.budget_seconds || '280' }}
+      BUDGET_SECONDS: ${{ github.event.inputs.session_seconds || '19800' }}
+      SESSION_SECONDS: ${{ github.event.inputs.session_seconds || '19800' }}
+      # A state checkpoint every five minutes inside the session, so a job that is killed
+      # takes minutes with it rather than the session's offset and pending work.
+      CHECKPOINT_EVERY: "300"
+      CHECKPOINT_CMD: "sh scripts/telegram_room_checkpoint.sh"
       TG_ALLOWED_CHATS: ${{ vars.TG_ALLOWED_CHATS }}
       TG_ALLOWED_USERS: ${{ vars.TG_ALLOWED_USERS }}
       TG_TOKEN_ENV: TELEGRAM_ROOM_BOT_TOKEN
@@ -122,7 +131,7 @@ jobs:
             fi
           fi
 
-      - name: Run the room for the window
+      - name: Run the session
         run: |
           set -o pipefail
           sh scripts/telegram_room_run.sh
@@ -145,66 +154,30 @@ jobs:
           [ "$rc" = "0" ] && echo "no secret in the logs"
           exit "$rc"
 
-      - name: Decide whether this window is worth a checkpoint
-        id: ckpt
-        if: always()
+      - name: Save state to the private repository
+        # Only for the optional private-state mode: the branch mode is checkpointed from
+        # inside the session (scripts/telegram_room_checkpoint.sh), every five minutes
+        # and once at the end, so a killed job does not take the session with it.
+        if: always() && vars.TG_STATE_REPO != ''
         run: |
           set -eu
-          updates=0
-          if [ -f "$STATE_DIR/telegram-state.json" ]; then
-            updates=$(python3 -c "import json,sys; d=json.load(open(sys.argv[1], encoding='utf-8')); print(int((d.get('counters') or {}).get('updates') or 0))" "$STATE_DIR/telegram-state.json" 2>/dev/null || echo 0)
+          if [ ! -d "$STATE_DIR" ] || [ ! -d "$STATE_DIR/.git" ]; then
+            echo "::warning::no state repository to save"
+            exit 0
           fi
-          # A window that answered nothing has nothing new to keep: saving it every five
-          # minutes would be 288 commits a day of the same bytes. Every third window is
-          # checkpointed anyway, and a branch that does not exist yet is always written.
-          periodic=0
-          if [ $(( GITHUB_RUN_NUMBER % 3 )) -eq 0 ]; then periodic=1; fi
-          if [ "$updates" -gt 0 ] || [ "$periodic" -eq 1 ] || [ "${RESTORED:-0}" = "0" ]; then
-            echo "save=1" >> "$GITHUB_OUTPUT"
-            echo "checkpointing: $updates update(s) this window, periodic=$periodic, restored=${RESTORED:-0}"
-          else
-            echo "save=0" >> "$GITHUB_OUTPUT"
-            echo "::notice::nothing happened in this window and it is not a periodic checkpoint: the state on $STATE_BRANCH is left as it was"
+          cd "$STATE_DIR"
+          rm -f ./*.lock ./*.tmp-* 2>/dev/null || true
+          git config user.name "orchestrator-bot"
+          git config user.email "orchestrator-bot@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "no change to save"
+            exit 0
           fi
+          git commit -q -m "room state: $(date -u '+%Y-%m-%dT%H:%M:%SZ') (run ${GITHUB_RUN_ID})"
+          git push -q origin HEAD:main
+          echo "saved state to $STATE_REPO"
 
-      - name: Save state
-        if: always() && steps.ckpt.outputs.save == '1'
-        run: |
-          set -eu
-          if [ ! -d "$STATE_DIR" ]; then
-            echo "::warning::no state directory to save"
-            exit 0
-          fi
-          if [ "${STATE_MODE:-branch}" = "repo" ]; then
-            cd "$STATE_DIR"
-            # never keep a token, a log of a token, or the lock in the state
-            rm -f ./*.lock ./*.tmp-* 2>/dev/null || true
-            git config user.name "orchestrator-bot"
-            git config user.email "orchestrator-bot@users.noreply.github.com"
-            git add -A
-            if git diff --cached --quiet; then
-              echo "no change to save"
-              exit 0
-            fi
-            git commit -q -m "room state: $(date -u '+%Y-%m-%dT%H:%M:%SZ') (run ${GITHUB_RUN_ID})"
-            git push -q origin HEAD:main
-            echo "saved state to $STATE_REPO"
-            exit 0
-          fi
-          # Seal into a staging directory and commit that, so the plaintext state never
-          # enters a git object in this repository.
-          sh scripts/telegram_state_crypto.sh seal "$STATE_DIR" "$SEALED/state.tar.gz.enc"
-          export GIT_INDEX_FILE="$RUNNER_TEMP/state.index"
-          export GIT_AUTHOR_NAME="orchestrator-bot"
-          export GIT_AUTHOR_EMAIL="orchestrator-bot@users.noreply.github.com"
-          export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME"
-          export GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
-          git --work-tree="$SEALED" add -A
-          tree=$(git write-tree)
-          stamp=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
-          commit=$(git commit-tree "$tree" -m "room state: ${stamp} (run ${GITHUB_RUN_ID})")
-          git push --force origin "$commit:refs/heads/$STATE_BRANCH"
-          echo "saved state ${commit} to $STATE_BRANCH"
 
       - name: Seal the results for the artifact
         if: always()
