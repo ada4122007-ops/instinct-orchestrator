@@ -15,6 +15,7 @@ KNOWN = frozenset({
     "allowed_users", "addressed_only", "roster", "state_file", "poll_timeout",
     "max_pending", "task_timeout", "stall_notice", "send_interval", "default_agent",
     "leader", "redact_env", "log_file", "room_note", "token_guard", "skills_dir",
+    "rooms",
 })
 
 DEFAULTS = {
@@ -43,6 +44,42 @@ LEADER_KNOWN = frozenset({"enabled", "model", "timeout", "gemini_model"})
 
 class ConfigError(ValueError):
     pass
+
+
+def _rooms(value):
+    """One agent's own room: a (chat_id, topic) that belongs to a single agent.
+
+    Shape: [{"chat_id": -100..., "thread_id": 42, "agent": "gemini", "allowed_users": [1]}]
+    ``thread_id`` is the forum topic; leave it out for a whole chat. The team room is
+    not listed here and keeps its leader, so an existing config keeps working.
+    """
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ConfigError("rooms must be a list")
+    out = []
+    for item in value:
+        if not isinstance(item, dict):
+            raise ConfigError("every room must be an object")
+        unknown = set(item) - {"chat_id", "thread_id", "agent", "allowed_users"}
+        if unknown:
+            raise ConfigError("room has unknown keys: %s" % ", ".join(sorted(unknown)))
+        if "chat_id" not in item or "agent" not in item:
+            raise ConfigError("a room needs chat_id and agent")
+        # A chat id is negative by design, so this cannot go through _number.
+        chat_id = item["chat_id"]
+        if isinstance(chat_id, bool) or not isinstance(chat_id, int):
+            raise ConfigError("rooms.chat_id must be an integer")
+        thread = item.get("thread_id")
+        if thread is not None and (isinstance(thread, bool) or not isinstance(thread, int)):
+            raise ConfigError("rooms.thread_id must be an integer")
+        out.append({
+            "chat_id": int(chat_id),
+            "thread_id": int(thread) if thread is not None else None,
+            "agent": str(item["agent"]).strip().lstrip("@").lower(),
+            "allowed_users": _int_list(item.get("allowed_users") or [], "rooms.allowed_users"),
+        })
+    return out
 
 
 def _int_list(value, where, allow_empty=True):
@@ -123,6 +160,7 @@ def load(path):
     cfg["allowed_chats"] = _int_list(cfg.get("allowed_chats"), "allowed_chats",
                                      allow_empty=False)
     cfg["allowed_users"] = _int_list(cfg.get("allowed_users"), "allowed_users")
+    cfg["rooms"] = _rooms(cfg.get("rooms"))
     cfg["addressed_only"] = bool(cfg["addressed_only"])
     cfg["poll_timeout"] = int(_number(cfg.get("poll_timeout"), "poll_timeout", 25))
     if not (1 <= cfg["poll_timeout"] <= 50):

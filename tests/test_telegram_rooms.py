@@ -1,0 +1,108 @@
+"""One agent's own room: a forum topic (or a whole chat) that belongs to one agent.
+
+The owner asked to talk to each agent on its own, with one bot for the whole team.
+These tests hold the routing: a message in an agent's topic is that agent's task
+with no @ and no leader, the answer goes back to the same topic, two topics never
+mix, and the team room keeps working exactly as it did.
+"""
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import tg_support  # noqa: E402
+
+CHAT = -1005706228906
+TOPIC_GEMINI = 11
+TOPIC_PERPLEXITY = 22
+
+
+class RoomTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def make(self, rooms):
+        self.bridge, self.api, self.queue, self.clock = tg_support.bridge_fixture(
+            self.dir, rooms=rooms)
+        return self.bridge
+
+    def say(self, text, thread_id=None):
+        update = self.api.push(text, thread_id=thread_id)
+        self.bridge.poll_once()
+        return update
+
+    def test_a_message_in_a_topic_goes_to_that_agent_without_a_mention(self):
+        self.make([{"chat_id": CHAT, "thread_id": TOPIC_GEMINI, "agent": "gemini"}])
+        self.say("لخص المحاضرة", thread_id=TOPIC_GEMINI)
+        self.assertEqual(len(self.queue.tasks), 1)
+        _task_id, task = self.queue.last_task()
+        self.assertEqual(task["requires"], ["llm"])
+        self.assertIn("Gemini", self.api.last()["text"])
+
+    def test_the_answer_goes_back_to_the_same_topic(self):
+        self.make([{"chat_id": CHAT, "thread_id": TOPIC_GEMINI, "agent": "gemini"}])
+        self.say("لخص المحاضرة", thread_id=TOPIC_GEMINI)
+        self.assertEqual(self.api.last()["thread_id"], TOPIC_GEMINI)
+
+    def test_two_topics_are_two_agents_and_never_mix(self):
+        self.make([
+            {"chat_id": CHAT, "thread_id": TOPIC_GEMINI, "agent": "gemini"},
+            {"chat_id": CHAT, "thread_id": TOPIC_PERPLEXITY, "agent": "perplexity"},
+        ])
+        self.say("مهمة أ", thread_id=TOPIC_GEMINI)
+        first = self.queue.last_task()[0]
+        self.say("مهمة ب", thread_id=TOPIC_PERPLEXITY)
+        second = self.queue.last_task()[0]
+        self.assertNotEqual(first, second)
+        self.assertIn("gemini", first)
+        self.assertIn("perplexity", second)
+        # the ack for the second message landed in the second topic only
+        self.assertEqual(self.api.last()["thread_id"], TOPIC_PERPLEXITY)
+        self.assertEqual([m["thread_id"] for m in self.api.sent],
+                         [TOPIC_GEMINI, TOPIC_PERPLEXITY])
+
+    def test_a_topic_that_belongs_to_nobody_still_needs_a_mention(self):
+        self.make([{"chat_id": CHAT, "thread_id": TOPIC_GEMINI, "agent": "gemini"}])
+        self.say("كلام عادي", thread_id=99)
+        self.assertEqual(self.queue.tasks, {})
+
+    def test_a_room_for_the_whole_chat_answers_any_topic_in_it(self):
+        self.make([{"chat_id": CHAT, "agent": "gemini"}])
+        self.say("مهمة", thread_id=TOPIC_GEMINI)
+        self.assertEqual(len(self.queue.tasks), 1)
+
+    def test_a_specific_topic_wins_over_the_whole_chat_room(self):
+        self.make([
+            {"chat_id": CHAT, "agent": "gemini"},
+            {"chat_id": CHAT, "thread_id": TOPIC_PERPLEXITY, "agent": "perplexity"},
+        ])
+        self.say("مهمة", thread_id=TOPIC_PERPLEXITY)
+        self.assertIn("perplexity", self.queue.last_task()[0])
+
+    def test_commands_still_work_inside_an_agents_topic(self):
+        self.make([{"chat_id": CHAT, "thread_id": TOPIC_GEMINI, "agent": "gemini"}])
+        self.say("/agents", thread_id=TOPIC_GEMINI)
+        self.assertIn("@gemini", self.api.last()["text"])
+        self.assertEqual(self.queue.tasks, {})
+
+    def test_the_team_room_is_unchanged_when_rooms_are_configured(self):
+        self.make([{"chat_id": CHAT, "thread_id": TOPIC_GEMINI, "agent": "gemini"}])
+        self.say("@perplexity دوّر")
+        self.assertEqual(len(self.queue.tasks), 1)
+        self.assertIn("perplexity", self.queue.last_task()[0])
+
+    def test_a_room_may_limit_who_can_talk_to_that_agent(self):
+        self.make([{"chat_id": CHAT, "thread_id": TOPIC_GEMINI, "agent": "gemini",
+                    "allowed_users": [999]}])
+        self.say("مهمة", thread_id=TOPIC_GEMINI)
+        self.assertEqual(self.queue.tasks, {})
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -52,13 +52,14 @@ class FakeTelegram(object):
         return out[:limit]
 
     def send_message(self, chat_id, text, reply_to_message_id=None,
-                     disable_preview=True, retries=2):
+                     disable_preview=True, retries=2, thread_id=None):
         if self.fail_sends:
             self.fail_sends -= 1
             raise RuntimeError("send failed on purpose")
         message_id = next(self._ids)
         self.sent.append({"chat_id": chat_id, "text": text,
-                          "reply_to": reply_to_message_id, "message_id": message_id})
+                          "reply_to": reply_to_message_id, "message_id": message_id,
+                          "thread_id": thread_id})
         return [{"message_id": message_id}]
 
     def send_typing(self, chat_id):
@@ -71,13 +72,16 @@ class FakeTelegram(object):
     # -- helpers ---------------------------------------------------------
     def push(self, text, *, chat_id=-1005706228906, user_id=555, username="abdallah",
              message_id=None, update_id=None, from_bot=False, reply_to_bot=False,
-             chat_type="supergroup"):
+             chat_type="supergroup", thread_id=None):
         update_id = update_id if update_id is not None else next(self._ids)
         message_id = message_id if message_id is not None else next(self._ids)
         msg = {"message_id": message_id, "date": 1765000000,
                "chat": {"id": chat_id, "type": chat_type},
                "from": {"id": user_id, "username": username, "is_bot": from_bot},
                "text": text}
+        if thread_id is not None:
+            msg["message_thread_id"] = int(thread_id)
+            msg["is_topic_message"] = True
         if reply_to_bot:
             msg["reply_to_message"] = {"message_id": message_id - 1,
                                        "from": {"id": self.bot_id,
@@ -165,7 +169,7 @@ class FakeQueue(object):
 
 def bridge_fixture(tmpdir, *, generate=None, allowed_users=(555,), addressed_only=True,
                    default_agent="gemini", api=None, queue=None, clock=None,
-                   roster_path=TEAM, state_name="state.json"):
+                   roster_path=TEAM, state_name="state.json", rooms=None):
     """A bridge wired to in-process doubles, with the real roster and real souls."""
     from orchestrator.telegram import roster as roster_mod
     from orchestrator.telegram.bridge import Bridge, State
@@ -179,6 +183,7 @@ def bridge_fixture(tmpdir, *, generate=None, allowed_users=(555,), addressed_onl
     state = State(os.path.join(tmpdir, state_name))
     bridge = Bridge(api, queue, team, leader, state,
                     allowed_chats=[-1005706228906], allowed_users=allowed_users,
+                    rooms=rooms,
                     bot_username=api.username, bot_id=api.bot_id,
                     addressed_only=addressed_only, poll_timeout=1, max_pending=5,
                     task_timeout=600, stall_notice=60, send_interval=0.0,

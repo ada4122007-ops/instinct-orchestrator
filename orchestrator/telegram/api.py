@@ -168,7 +168,7 @@ class TelegramAPI(object):
         result = self._call("getUpdates", payload, timeout=self.timeout + timeout + 10)
         return result if isinstance(result, list) else []
 
-    def send_message(self, chat_id, text, reply_to_message_id=None,
+    def send_message(self, chat_id, text, reply_to_message_id=None, thread_id=None,
                      disable_preview=True, retries=2):
         """Send plain text, split to Telegram's limit, in order.
 
@@ -183,6 +183,9 @@ class TelegramAPI(object):
                        "disable_notification": i > 0}
             if reply_to_message_id is not None and i == 0:
                 payload["reply_to_message_id"] = int(reply_to_message_id)
+            if thread_id is not None:
+                # A forum topic: the answer belongs in the topic it was asked in.
+                payload["message_thread_id"] = int(thread_id)
                 payload["allow_sending_without_reply"] = True
             attempt = 0
             while True:
@@ -201,9 +204,12 @@ class TelegramAPI(object):
                     self._sleep(2.0 * attempt)
         return sent
 
-    def send_typing(self, chat_id):
+    def send_typing(self, chat_id, thread_id=None):
         try:
-            self._call("sendChatAction", {"chat_id": chat_id, "action": "typing"})
+            payload = {"chat_id": chat_id, "action": "typing"}
+            if thread_id is not None:
+                payload["message_thread_id"] = int(thread_id)
+            self._call("sendChatAction", payload)
             return True
         except TelegramError:
             return False

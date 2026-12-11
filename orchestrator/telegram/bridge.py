@@ -103,7 +103,8 @@ class State(object):
 
 class Bridge(object):
     def __init__(self, api, queue, roster, leader, state, *, allowed_chats=(),
-                 allowed_users=(), bot_username=None, bot_id=None, addressed_only=True,
+                 allowed_users=(), rooms=None, bot_username=None, bot_id=None,
+                 addressed_only=True,
                  poll_timeout=25, max_pending=20, task_timeout=3600.0,
                  stall_notice=120.0, send_interval=1.0, base_dir=None, secrets=(),
                  logger=None, clock=time.time, sleeper=time.sleep,
@@ -118,6 +119,18 @@ class Bridge(object):
         self.state = state
         self.allowed_chats = {int(c) for c in allowed_chats}
         self.allowed_users = {int(u) for u in allowed_users}
+        # rooms: {(chat_id, thread_id_or_None): {"agent": handle, "allowed_users": set}}.
+        # A room in this table is one agent's own room: every message there goes to
+        # that agent, with no @ and no leader. The team room is not in the table and
+        # keeps working exactly as before, which is what makes the migration safe.
+        self.rooms = {}
+        for room in rooms or ():
+            key = (int(room["chat_id"]),
+                   int(room["thread_id"]) if room.get("thread_id") is not None else None)
+            self.rooms[key] = {
+                "agent": str(room["agent"]),
+                "allowed_users": {int(u) for u in (room.get("allowed_users") or ())},
+            }
         self.bot_username = (bot_username or "").lstrip("@") or None
         self.bot_id = bot_id
         self.addressed_only = bool(addressed_only)
@@ -153,7 +166,7 @@ class Bridge(object):
                 out = out.replace(secret, "<secret>")
         return out
 
-    def _say(self, chat_id, text, reply_to=None):
+    def _say(self, chat_id, text, reply_to=None, thread_id=None):
         text = self._scrub(text)
         chat_id = int(chat_id)
         now = self.clock()
@@ -162,14 +175,15 @@ class Bridge(object):
             self._sleep(wait)
         self._last_send[chat_id] = self.clock()
         try:
-            sent = self.api.send_message(chat_id, text, reply_to_message_id=reply_to)
+            sent = self.api.send_message(chat_id, text, reply_to_message_id=reply_to,
+                                         thread_id=thread_id)
             # The id of the message that went out, and what it said. This is the room's
             # own words, so it belongs in the front's log inside the sealed state - the
             # only way to answer "what did it actually say" after the fact.
             message_id = None
             if isinstance(sent, list) and sent and isinstance(sent[0], dict):
                 message_id = sent[0].get("message_id")
-            self.log("sent", chat_id=chat_id, reply_to=reply_to,
+            self.log("sent", chat_id=chat_id, reply_to=reply_to, thread_id=thread_id,
                      message_id=message_id, text=text)
             return True
         except Exception as e:  # noqa: BLE001 - a send failure is recorded, not raised
@@ -220,6 +234,20 @@ class Bridge(object):
             self.log("ignored_user", chat_id=incoming.chat_id, user_id=incoming.user_id)
             return
 
+        room = self._room_for(incoming)
+        if room is not None and not (incoming.text or "").startswith("/"):
+            # One agent's own room: the message is that agent's task, no @ needed.
+            if room["allowed_users"] and incoming.user_id not in room["allowed_users"]:
+                self.state.counters["ignored"] += 1
+                self.log("ignored_user", chat_id=incoming.chat_id,
+                         thread_id=incoming.thread_id, user_id=incoming.user_id,
+                         room=room["agent"])
+                return
+            self.log("routed", kind="solo", chat_id=incoming.chat_id,
+                     thread_id=incoming.thread_id, agents=[room["agent"]])
+            self.dispatch(room["agent"], incoming.text or "", incoming)
+            return
+
         route = protocol.route(incoming, self.roster, self.bot_username,
                                addressed_only=self.addressed_only)
         if route.kind == protocol.KIND_IGNORE:
@@ -242,6 +270,19 @@ class Bridge(object):
                 self.dispatch(handle, route.text, route.incoming)
         elif route.kind == protocol.KIND_LEADER:
             self.leader_turn(route)
+
+    def _room_for(self, incoming):
+        """The solo room this message belongs to, or None for the team room."""
+        if not self.rooms:
+            return None
+        thread = incoming.thread_id
+        thread = int(thread) if thread is not None else None
+        room = self.rooms.get((int(incoming.chat_id), thread))
+        if room is None and thread is not None:
+            # A room registered for the whole chat answers any topic in it, unless a
+            # topic of its own is registered.
+            room = self.rooms.get((int(incoming.chat_id), None))
+        return room
 
     # -- the leader's turn -----------------------------------------------
     def leader_turn(self, route):
@@ -329,12 +370,14 @@ class Bridge(object):
             return None
         self.state.pending[task_id] = {
             "chat_id": int(incoming.chat_id), "message_id": incoming.message_id,
+            "thread_id": incoming.thread_id,
             "agent": agent.handle, "created": self.clock(), "notified": False,
             "effect": bool(effect),
         }
         self.state.counters["dispatched"] += 1
         self._say(incoming.chat_id,
-                  render.render_ack(agent.name, task_id, text), incoming.message_id)
+                  render.render_ack(agent.name, task_id, text), incoming.message_id,
+                  thread_id=incoming.thread_id)
         self.log("dispatched", task_id=task_id, agent=agent.handle,
                  effect=bool(effect), chars=len(text))
         return task_id
@@ -476,14 +519,14 @@ class Bridge(object):
             if status.get("state") == "rejected":
                 self._say(entry["chat_id"], render.render_rejected(agent, task_id,
                                                                   status.get("reason") or ""),
-                          entry.get("message_id"))
+                          entry.get("message_id"), thread_id=entry.get("thread_id"))
                 self.state.pending.pop(task_id, None)
                 done += 1
                 continue
             if status.get("terminal"):
                 doc = status.get("result") or self.queue.result(task_id) or {}
                 self._say(entry["chat_id"], render.render_result(agent, task_id, doc),
-                          entry.get("message_id"))
+                          entry.get("message_id"), thread_id=entry.get("thread_id"))
                 self.state.pending.pop(task_id, None)
                 done += 1
                 self.state.counters["answered"] += 1
@@ -492,14 +535,14 @@ class Bridge(object):
             age = now - float(entry.get("created") or now)
             if age > self.task_timeout:
                 self._say(entry["chat_id"], render.render_timeout(agent, task_id, age),
-                          entry.get("message_id"))
+                          entry.get("message_id"), thread_id=entry.get("thread_id"))
                 self.state.pending.pop(task_id, None)
                 done += 1
                 continue
             if age > self.stall_notice and not entry.get("notified"):
                 entry["notified"] = True
                 self._say(entry["chat_id"], render.render_stall(agent, task_id),
-                          entry.get("message_id"))
+                          entry.get("message_id"), thread_id=entry.get("thread_id"))
         return done
 
     # -- lifecycle -------------------------------------------------------

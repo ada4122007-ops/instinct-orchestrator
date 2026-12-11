@@ -96,6 +96,7 @@ def build(cfg, *, environ=None, api=None, queue=None, generate=None,
             return _collect(cfg["base_dir"])
     kwargs = {"allowed_chats": cfg["allowed_chats"],
               "allowed_users": cfg["allowed_users"],
+              "rooms": cfg.get("rooms") or [],
               "bot_username": bot_username,
               "bot_id": getattr(api, "bot_id", None),
               "addressed_only": cfg["addressed_only"],

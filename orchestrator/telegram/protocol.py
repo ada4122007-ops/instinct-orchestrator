@@ -50,11 +50,11 @@ class Incoming(object):
 
     __slots__ = ("update_id", "chat_id", "chat_type", "message_id", "user_id",
                  "username", "text", "from_bot", "reply_to_message_id",
-                 "reply_to_bot", "date")
+                 "reply_to_bot", "date", "thread_id")
 
     def __init__(self, update_id, chat_id, chat_type, message_id, user_id, username,
                  text, from_bot=False, reply_to_message_id=None, reply_to_bot=False,
-                 date=None):
+                 date=None, thread_id=None):
         self.update_id = update_id
         self.chat_id = chat_id
         self.chat_type = chat_type
@@ -66,6 +66,9 @@ class Incoming(object):
         self.reply_to_message_id = reply_to_message_id
         self.reply_to_bot = reply_to_bot
         self.date = date
+        # A forum topic: every message carries the id of the topic it was written in,
+        # and the answer must go back to that same topic.
+        self.thread_id = thread_id
 
     def __repr__(self):
         return "<Incoming %s chat=%s msg=%s user=%s>" % (
@@ -131,6 +134,7 @@ def extract(update, bot_id=None, bot_username=None):
         reply_to_message_id=reply.get("message_id"),
         reply_to_bot=reply_to_bot,
         date=msg.get("date"),
+        thread_id=msg.get("message_thread_id"),
     )
 
 

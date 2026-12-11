@@ -44,6 +44,25 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaises(config_mod.ConfigError):
             config_mod.load(self.write(surprise=True))
 
+    def test_rooms_are_parsed_into_chat_topic_agent(self):
+        cfg = config_mod.load(self.write(rooms=[
+            {"chat_id": -1005706228906, "thread_id": 11, "agent": "@Gemini"},
+            {"chat_id": -1005706228906, "agent": "perplexity", "allowed_users": [5]},
+        ]))
+        self.assertEqual(cfg["rooms"][0], {"chat_id": -1005706228906, "thread_id": 11,
+                                           "agent": "gemini", "allowed_users": []})
+        self.assertEqual(cfg["rooms"][1]["thread_id"], None)
+        self.assertEqual(cfg["rooms"][1]["allowed_users"], [5])
+
+    def test_a_room_with_an_unknown_key_is_refused(self):
+        with self.assertRaises(config_mod.ConfigError):
+            config_mod.load(self.write(rooms=[{"chat_id": -1005706228906,
+                                               "agent": "gemini", "colour": "red"}]))
+
+    def test_no_rooms_means_the_team_room_only(self):
+        cfg = config_mod.load(self.write())
+        self.assertEqual(cfg["rooms"], [])
+
     def test_a_config_that_would_answer_any_room_is_refused(self):
         with self.assertRaises(config_mod.ConfigError):
             config_mod.load(self.write(allowed_chats=[]))
