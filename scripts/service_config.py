@@ -21,6 +21,15 @@ MODEL_ENV = ["PATH", "HOME", "TMPDIR", "GEMINI_API_KEY", "GEMINI_MODELS",
              "MODEL_USAGE_LOG"]
 
 
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _script(name):
+    """An absolute path: the worker runs in a scratch directory of its own, so a
+    relative path would not find the script at all."""
+    return os.path.join(ROOT, "scripts", name)
+
+
 def build(state, *, has_opencode=None):
     """The service config for one state directory."""
     if has_opencode is None:
@@ -32,15 +41,15 @@ def build(state, *, has_opencode=None):
                # chatgpt: an open OpenAI model on Cloudflare, named here and never in
                # the task, so a payload cannot choose the provider or the bill.
                {"id": "chatgpt", "capabilities": ["chatgpt"],
-                "command": ["python3", "examples/cli_worker.py", "--", "python3",
-                            "scripts/model_task.py", "cloudflare/@cf/openai/gpt-oss-120b",
-                            "{prompt}"],
+                "command": ["python3", os.path.join(ROOT, "examples", "cli_worker.py"),
+                            "--", "python3", _script("model_task.py"),
+                            "cloudflare/@cf/openai/gpt-oss-120b", "{prompt}"],
                 "env_allow": MODEL_ENV},
                # manus: the read-only web agent. It fetches public pages and answers;
                # it has no path to sign in, post, message or pay.
                {"id": "manus", "capabilities": ["manus"],
-                "command": ["python3", "examples/cli_worker.py", "--", "python3",
-                            "scripts/web_task.py", "{prompt}"],
+                "command": ["python3", os.path.join(ROOT, "examples", "cli_worker.py"),
+                            "--", "python3", _script("web_task.py"), "{prompt}"],
                 "env_allow": MODEL_ENV},
            ]}
     if has_opencode:
@@ -48,8 +57,8 @@ def build(state, *, has_opencode=None):
         # opencode" instead of queueing work that cannot run.
         doc["extra_workers"].append(
             {"id": "opencode", "capabilities": ["opencode"],
-             "command": ["python3", "examples/cli_worker.py", "--", "sh",
-                         "scripts/opencode_task.sh", "{prompt}"],
+             "command": ["python3", os.path.join(ROOT, "examples", "cli_worker.py"),
+                         "--", "sh", _script("opencode_task.sh"), "{prompt}"],
              "env_allow": ["PATH", "HOME", "TMPDIR", "GEMINI_API_KEY", "OPENROUTER_API_KEY"]})
     return doc
 
