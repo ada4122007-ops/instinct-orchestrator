@@ -55,6 +55,8 @@ class TeamFileTests(unittest.TestCase):
         for handle in ("leader", "gemini", "chatgpt", "research", "manus"):
             self.assertIn("@" + handle, text)
         self.assertIn("مش متوصل", text)
+        # an agent nobody serves is flagged, with the capability it needs
+        self.assertIn("مفيش worker للقدرة manus", text)
 
 
 class ValidationTests(unittest.TestCase):

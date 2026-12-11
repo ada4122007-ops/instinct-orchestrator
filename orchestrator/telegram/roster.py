@@ -120,7 +120,14 @@ class Roster(object):
     def describe(self):
         lines = []
         for agent in self.agents.values():
-            flag = "" if agent.enabled else "  (مش متوصل)"
+            if not agent.enabled:
+                flag = "  (مش متوصل)"
+            elif not agent.served:
+                # In the roster, but nothing serves its capability: say that here
+                # too, so /agents never reads as if the agent were working.
+                flag = "  (مش متوصل - مفيش worker للقدرة %s)" % ", ".join(agent.requires)
+            else:
+                flag = ""
             lines.append("%s %s - %s%s" % (agent.mention, agent.name,
                                            agent.description or "no description", flag))
         return "\n".join(lines)

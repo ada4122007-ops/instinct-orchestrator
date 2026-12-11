@@ -113,11 +113,13 @@ class DispatchTests(Base):
         self.assertTrue(any(i.endswith("_gemini") for i in ids))
         self.assertTrue(any(i.endswith("_research") for i in ids))
 
-    def test_a_disabled_agent_is_named_and_nothing_is_queued(self):
+    def test_an_agent_with_no_worker_is_named_and_nothing_is_queued(self):
+        # Manus is in the roster (enabled) but no worker serves "manus": the room
+        # must say so instead of queueing work nobody will pick up.
         self.make()
         self.say("@manus اعمل كل حاجة")
         self.assertEqual(self.queue.tasks, {})
-        self.assertIn("مش متوصل", self.api.last()["text"])
+        self.assertIn("مفيش worker", self.api.last()["text"])
 
     def test_the_same_message_delivered_twice_is_one_task(self):
         self.make()
