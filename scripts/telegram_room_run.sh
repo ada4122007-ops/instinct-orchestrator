@@ -83,7 +83,7 @@ if shutil.which("opencode"):
     doc["extra_workers"] = [{
         "id": "opencode", "capabilities": ["opencode"],
         "command": ["python3", "examples/cli_worker.py", "--",
-                    "opencode", "run", "{prompt}"],
+                    "sh", "scripts/opencode_task.sh", "{prompt}"],
         "env_allow": ["PATH", "HOME", "TMPDIR", "GEMINI_API_KEY", "OPENROUTER_API_KEY"],
         "timeout": 600,
     }]

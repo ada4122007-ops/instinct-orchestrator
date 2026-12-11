@@ -18,6 +18,10 @@ payload). Without the binary the capability is simply unserved and the room says
 Cost: zero. opencode is open source and the model key is the one the room already
 has (GEMINI_API_KEY, or the OpenRouter/Cloudflare chain).
 
-Not verified yet: a real coding task through the room. The worker registration and
-the roster flag are in place; the first run that sees a finished opencode task is
-what turns this line into evidence.
+Policy (the owner's, 2026-12-11): the room may change code and open branches by
+itself; merging to main waits for his yes. `scripts/opencode_task.sh` enforces it
+structurally - it creates `agent/opencode-<utc>`, runs opencode there, commits,
+pushes that branch, and has no merge step at all. The task result names the branch
+so the owner can review it. `tests/test_opencode_task.py` runs the script against a
+real git repository with a fake opencode binary: the work lands on a branch, main
+does not move, and the script contains no way to push to main.
