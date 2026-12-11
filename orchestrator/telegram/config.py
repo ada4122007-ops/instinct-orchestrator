@@ -14,7 +14,7 @@ KNOWN = frozenset({
     "base_dir", "queue", "http", "token_file", "token_env", "allowed_chats",
     "allowed_users", "addressed_only", "roster", "state_file", "poll_timeout",
     "max_pending", "task_timeout", "stall_notice", "send_interval", "default_agent",
-    "leader", "redact_env", "log_file", "room_note", "token_guard",
+    "leader", "redact_env", "log_file", "room_note", "token_guard", "skills_dir",
 })
 
 DEFAULTS = {
@@ -31,6 +31,7 @@ DEFAULTS = {
     "leader": {"enabled": True, "model": None, "timeout": 30.0},
     "redact_env": [],
     "room_note": "",
+    "skills_dir": "",
     "token_guard": {"enabled": True, "reserved_env": [], "reserved_files": [],
                     "lock_dir": "/tmp"},
 }

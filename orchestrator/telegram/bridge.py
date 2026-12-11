@@ -107,13 +107,14 @@ class Bridge(object):
                  poll_timeout=25, max_pending=20, task_timeout=3600.0,
                  stall_notice=120.0, send_interval=1.0, base_dir=None, secrets=(),
                  logger=None, clock=time.time, sleeper=time.sleep,
-                 status_fn=None, queue_label=None):
+                 status_fn=None, queue_label=None, skills=None):
         if not allowed_chats:
             raise BridgeError("allowed_chats is empty: this front would answer any room")
         self.api = api
         self.queue = queue
         self.roster = roster
         self.leader = leader
+        self.skills = skills
         self.state = state
         self.allowed_chats = {int(c) for c in allowed_chats}
         self.allowed_users = {int(u) for u in allowed_users}
@@ -254,7 +255,7 @@ class Bridge(object):
             self.state.staged[str(incoming.chat_id)] = {
                 "agent": decision.agent, "prompt": decision.prompt,
                 "effect": decision.effect, "created": self.clock(),
-                "message_id": incoming.message_id,
+                "message_id": incoming.message_id, "skill": decision.skill,
             }
             text = render.render_confirm(self._agent_name(decision.agent),
                                          decision.effect, decision.prompt)
@@ -266,14 +267,14 @@ class Bridge(object):
         if decision.note:
             self._say(incoming.chat_id, render.render_leader_fallback(decision.note),
                       incoming.message_id)
-        self.dispatch(decision.agent, decision.prompt, incoming)
+        self.dispatch(decision.agent, decision.prompt, incoming, skill=decision.skill)
 
     def _agent_name(self, handle):
         agent = self.roster.get(handle)
         return agent.name if agent else str(handle)
 
     # -- dispatch --------------------------------------------------------
-    def dispatch(self, handle, text, incoming, effect=None, task_seed=None):
+    def dispatch(self, handle, text, incoming, effect=None, task_seed=None, skill=None):
         agent = self.roster.get(handle)
         if agent is None:
             self._say(incoming.chat_id, "مفيش وكيل بالاسم ده. /agents تشوف الفريق.",
@@ -304,7 +305,7 @@ class Bridge(object):
                               agent.handle)
         if effect:
             task_id = task_id + "_fx"
-        prompt = self._compose(agent, text)
+        prompt = self._compose(agent, text, skill)
         try:
             self.queue.submit(task_id, prompt, requires=agent.requires, effect=effect,
                               max_attempts=agent.max_attempts)
@@ -330,16 +331,23 @@ class Bridge(object):
                  effect=bool(effect), chars=len(text))
         return task_id
 
-    def _compose(self, agent, text):
-        """The prompt an agent actually receives: its soul, then the task.
+    def _compose(self, agent, text, skill=None):
+        """The prompt an agent actually receives: its soul, the tool's skill, then the task.
 
         The soul travels with the task so the agent's standing rules survive a
-        restart of the front and are visible in the task file itself.
+        restart of the front and are visible in the task file itself. The skill does
+        the same for the tool the leader chose: what it is for, how it runs, and what
+        it needs from the owner before it can produce anything.
         """
+        parts = []
         soul = agent.soul_text(getattr(self.roster, "base_dir", None))
-        if not soul:
-            return text
-        return "%s\n\n---\n\nTASK\n%s" % (soul, text)
+        if soul:
+            parts.append(soul)
+        chosen = self.skills.get(skill) if self.skills is not None else None
+        if chosen is not None:
+            parts.append("---\n\nTOOL\n" + chosen.prompt_text())
+        parts.append("TASK\n" + text)
+        return "\n\n---\n\n".join(parts)
 
     # -- staged actions --------------------------------------------------
     def confirm(self, route):
@@ -350,7 +358,8 @@ class Bridge(object):
             return
         self.state.staged.pop(chat, None)
         self.dispatch(staged.get("agent"), staged.get("prompt"), route.incoming,
-                      effect=staged.get("effect"), task_seed=staged.get("message_id"))
+                      effect=staged.get("effect"), task_seed=staged.get("message_id"),
+                      skill=staged.get("skill"))
 
     def deny(self, route):
         chat = str(route.incoming.chat_id)

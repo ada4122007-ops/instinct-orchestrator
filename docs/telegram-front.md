@@ -63,6 +63,13 @@ it is never the token. Exit codes are distinct on purpose: `2` bad config, `3` t
 already in use, `4` token rejected by Telegram. The guard cannot see another machine, so
 the room's own bot is the real answer; the checks are what make a mistake loud on one host.
 
+## Choosing a tool
+
+The room knows twenty outside tools - image, deck, voice, research, notes, automation -
+as skill files in `agents/skills/`, one per tool. The leader reads a one-line index of
+all of them and picks by the task; a tool that is not connected is named as such in the
+reply instead of being pretended. See `docs/telegram-skills.md`.
+
 ## Running it for free: a scheduled session
 
 There is no paid host and no card. The free path that is already proven in this project is

@@ -17,6 +17,7 @@ from .api import TelegramAPI, read_token
 from .guard import TokenConflict, TokenGuard
 from .bridge import Bridge, State
 from .leader import Leader
+from . import skills as skills_mod
 from .queue import HttpQueue, InboxQueue
 
 
@@ -75,8 +76,13 @@ def build(cfg, *, environ=None, api=None, queue=None, generate=None,
         generate, why = build_generate(cfg, environ)
         if why:
             notes.append(why)
+    skills_dir = cfg.get("skills_dir") or os.path.join(
+        os.path.dirname(os.path.abspath(cfg["roster"])), "skills")
+    tool_skills = skills_mod.load(skills_dir)
+    if len(tool_skills):
+        notes.append("%d tool skill(s) loaded from %s" % (len(tool_skills), skills_dir))
     leader = Leader(team, generate=generate, default_agent=cfg.get("default_agent"),
-                    room_note=cfg.get("room_note") or "")
+                    room_note=cfg.get("room_note") or "", skills=tool_skills)
     if leader.default_agent is None:
         raise config_mod.ConfigError("no enabled agent to dispatch to")
     if team.get(leader.default_agent) is None:
@@ -101,7 +107,8 @@ def build(cfg, *, environ=None, api=None, queue=None, generate=None,
               "base_dir": cfg.get("base_dir"),
               "secrets": config_mod.secrets_from_env(cfg, environ),
               "logger": logger or config_mod.jsonl_logger(cfg.get("log_file")),
-              "status_fn": status_fn}
+              "status_fn": status_fn,
+              "skills": tool_skills}
     if clock is not None:
         kwargs["clock"] = clock
     if sleeper is not None:
