@@ -39,7 +39,10 @@ jobs:
     # ends on its own clock and the last checkpoint is a clean one.
     timeout-minutes: 340
     env:
-      STATE_BRANCH: telegram-state
+      # A new bot means a new state: the guard refuses a state file that belongs to
+      # another token, which is exactly what protects the room from mixing two bots.
+      # The old branch stays where it is, untouched, as the record of the old room.
+      STATE_BRANCH: telegram-state-v2
       # Optional: keep the state in a private repository instead of a branch here.
       # The workflow still runs in this (public) repository, so the minutes stay free;
       # only the state moves, which is what makes the room's own words private.
