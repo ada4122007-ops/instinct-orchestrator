@@ -12,24 +12,28 @@ name: telegram-room
 # runner keeping anything.
 on:
   schedule:
-    # Every 30 minutes, for a 25-minute window. Adjust both together: the window must
-    # be shorter than the gap or two runs would overlap.
-    - cron: "5,35 * * * *"
+    # Every 5 minutes - the shortest interval GitHub accepts for a schedule - with a
+    # window that ends before the next one is due. The gap between windows is the only
+    # time the room cannot answer in, so it is kept as small as the platform allows.
+    - cron: "*/5 * * * *"
   workflow_dispatch:
     inputs:
       budget_seconds:
-        description: "How long this run polls (default 1500)"
+        description: "How long this run polls (default 280)"
         required: false
-        default: "1500"
+        default: "280"
 permissions:
   contents: write
 concurrency:
+  # One poller on one token, always: a run that arrives while the previous window is
+  # still going waits rather than overlapping, and GitHub keeps only the newest waiting
+  # run, so a tick with nowhere to go is dropped quietly instead of stacked.
   group: telegram-room
-  cancel-in-progress: false    # never two pollers on one bot token
+  cancel-in-progress: false
 jobs:
   room:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 15
     env:
       STATE_BRANCH: telegram-state
       # Optional: keep the state in a private repository instead of a branch here.
@@ -40,7 +44,7 @@ jobs:
       # The snapshot is sealed with this before it lands on a branch anyone can read.
       # Generate once with: openssl rand -base64 32
       TG_STATE_KEY: ${{ secrets.TG_STATE_KEY }}
-      BUDGET_SECONDS: ${{ github.event.inputs.budget_seconds || '1500' }}
+      BUDGET_SECONDS: ${{ github.event.inputs.budget_seconds || '280' }}
       TG_ALLOWED_CHATS: ${{ vars.TG_ALLOWED_CHATS }}
       TG_ALLOWED_USERS: ${{ vars.TG_ALLOWED_USERS }}
       TG_TOKEN_ENV: TELEGRAM_ROOM_BOT_TOKEN
@@ -109,9 +113,11 @@ jobs:
                 echo "::error::$STATE_BRANCH exists but carries no sealed snapshot. Refusing to guess: a branch with plaintext state is not read, and nothing is overwritten. Inspect the branch, or start a new one."
                 exit 1
               fi
+              echo "RESTORED=1" >> "$GITHUB_ENV"
               sh scripts/telegram_state_crypto.sh open "$SEALED/state.tar.gz.enc" "$STATE_DIR"
               echo "restored $(du -sh "$STATE_DIR" | cut -f1) of sealed state from $STATE_BRANCH"
             else
+              echo "RESTORED=0" >> "$GITHUB_ENV"
               echo "::notice::no $STATE_BRANCH branch yet: this run starts from empty state"
             fi
           fi
@@ -139,8 +145,30 @@ jobs:
           [ "$rc" = "0" ] && echo "no secret in the logs"
           exit "$rc"
 
-      - name: Save state
+      - name: Decide whether this window is worth a checkpoint
+        id: ckpt
         if: always()
+        run: |
+          set -eu
+          updates=0
+          if [ -f "$STATE_DIR/telegram-state.json" ]; then
+            updates=$(python3 -c "import json,sys; d=json.load(open(sys.argv[1], encoding='utf-8')); print(int((d.get('counters') or {}).get('updates') or 0))" "$STATE_DIR/telegram-state.json" 2>/dev/null || echo 0)
+          fi
+          # A window that answered nothing has nothing new to keep: saving it every five
+          # minutes would be 288 commits a day of the same bytes. Every third window is
+          # checkpointed anyway, and a branch that does not exist yet is always written.
+          periodic=0
+          if [ $(( GITHUB_RUN_NUMBER % 3 )) -eq 0 ]; then periodic=1; fi
+          if [ "$updates" -gt 0 ] || [ "$periodic" -eq 1 ] || [ "${RESTORED:-0}" = "0" ]; then
+            echo "save=1" >> "$GITHUB_OUTPUT"
+            echo "checkpointing: $updates update(s) this window, periodic=$periodic, restored=${RESTORED:-0}"
+          else
+            echo "save=0" >> "$GITHUB_OUTPUT"
+            echo "::notice::nothing happened in this window and it is not a periodic checkpoint: the state on $STATE_BRANCH is left as it was"
+          fi
+
+      - name: Save state
+        if: always() && steps.ckpt.outputs.save == '1'
         run: |
           set -eu
           if [ ! -d "$STATE_DIR" ]; then

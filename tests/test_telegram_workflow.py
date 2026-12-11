@@ -45,6 +45,19 @@ class WorkflowTests(unittest.TestCase):
 
     def test_one_poller_is_enforced_by_a_concurrency_group(self):
         self.assertIn("group: telegram-room", self.text)
+        self.assertIn("cancel-in-progress: false", self.text)
+
+    def test_the_window_is_as_short_as_the_platform_allows(self):
+        # 5 minutes is GitHub's minimum cron interval; the window has to end inside it.
+        self.assertIn('cron: "*/5 * * * *"', self.text)
+        self.assertIn("budget_seconds", self.text)
+        self.assertIn('default: "280"', self.text)
+        self.assertIn("timeout-minutes: 15", self.text)
+
+    def test_an_idle_window_does_not_commit_state(self):
+        self.assertIn("steps.ckpt.outputs.save == '1'", self.text)
+        self.assertIn("GITHUB_RUN_NUMBER % 3", self.text)
+        self.assertIn("nothing happened in this window", self.text)
 
     def test_the_key_is_a_secret_and_the_room_id_is_a_variable(self):
         self.assertIn("secrets.TG_STATE_KEY", self.text)

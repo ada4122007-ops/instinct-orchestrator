@@ -282,9 +282,18 @@ front on the host holds its lock (exit `3`); a token Telegram rejects exits `4`,
 config `2`.
 
 **No always-on host?** `scripts/telegram_room_run.sh` runs a window instead of a daemon, and
-`.github/workflows/telegram-room.yml` schedules it (cron `5,35 * * * *`, 25 minutes each),
-with the queue database, the results and the front's state kept on the `telegram-state`
-branch, sealed (`scripts/telegram_state_crypto.sh`, key in `TG_STATE_KEY`) because the
-branch is public. Inside a window the room answers in seconds; between windows messages wait on
-Telegram's side and are taken, in order, by the next run. The limits are listed in
-`docs/telegram-front.md`.
+`.github/workflows/telegram-room.yml` schedules it (cron `*/5 * * * *`, a 4m40s window every
+five minutes - the shortest interval GitHub accepts), with the queue database, the results
+and the front's state kept on the `telegram-state` branch, sealed
+(`scripts/telegram_state_crypto.sh`, key in `TG_STATE_KEY`) because the branch is public.
+Inside a window the room answers in seconds; between windows messages wait on Telegram's
+side and are taken, in order, by the next run. A window that answered nothing does not
+commit, and every third window is checkpointed regardless, so the branch gets commits for
+work rather than for the clock. The limits are listed in `docs/telegram-front.md`.
+
+Standard runners on a public repository are free and do not draw on the account's included
+minutes (GitHub's billing documentation: "Standard GitHub-hosted runners in public
+repositories" is listed as usage that "remains free independently and does not reduce the
+included compute usage"), so the 2,000-minute allowance is not what limits this. What does
+limit it is GitHub's scheduler: a cron tick is best-effort and can be delayed by several
+minutes under load, so the gap between windows is sometimes longer than five.

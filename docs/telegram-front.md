@@ -70,13 +70,17 @@ GitHub Actions (`.github/workflows/orchestrator-scheduled.yml` runs the service 
 so the room uses the same shape: `scripts/telegram_room_run.sh` plus
 `.github/workflows/telegram-room.yml`.
 
-    cron "5,35 * * * *"      a 25-minute window twice an hour
+    cron "*/5 * * * *"       a 4m40s window every 5 minutes: the shortest interval GitHub accepts
     state                    branch telegram-state: data/ (db, inbox, results) and telegram-state.json
-    overlap                  concurrency group telegram-room; a second run waits
+    overlap                  concurrency group telegram-room; a second run waits, and only the
+                             newest waiting run is kept, so a tick with nowhere to go is dropped
+    checkpoint               only when the window answered something, plus every third window
 
 What a run does: restore state, start the service, poll for `BUDGET_SECONDS`, stop the
-service and let it drain, checkpoint the database, force-push one state commit, keep the
-logs as an artifact.
+service and let it drain, checkpoint the database, and push one state commit when there is
+something new in it (a window that answered nothing leaves the branch alone, which is what
+keeps 288 runs a day from becoming 288 commits). The offset lives in the state file, so a
+message is never answered twice.
 
 The limits, stated plainly:
 
