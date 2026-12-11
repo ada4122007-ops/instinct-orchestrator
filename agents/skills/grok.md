@@ -13,3 +13,7 @@ api: xAI API key
 Marked `needs_key`. The video generation lives in the app, not the API: a clip the
 owner wants produced needs his own account, so the room stages the description and he
 runs it.
+
+Checked through OpenRouter on 2026-12-11: `x-ai/grok-4.5` is listed, but the call
+returns **402 insufficient credits**. The status stays `needs_key`.
+

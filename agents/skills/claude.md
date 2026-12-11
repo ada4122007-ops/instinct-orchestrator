@@ -16,3 +16,8 @@ and the reply says so in one line if the difference matters.
 
 Claude is the right answer for a 40-page document that has to be read whole, or for a
 review that must not miss a case.
+
+Checked through OpenRouter on 2026-12-11: the key is valid and lists
+`anthropic/claude-haiku-5.5`, but every call returns **402 insufficient credits** -
+the account has never purchased credits. So the status stays `needs_key`:
+OpenRouter is not a free path to Claude.

@@ -91,3 +91,24 @@ vendor's current documentation. The files are conservative: a tool is only descr
 `api` when that is well established, and everything else is `browser` or `owner_only`.
 Before connecting any of them, check the vendor's own docs for that day's terms and
 price.
+
+## Checked against the owner's own keys (2026-12-11)
+
+What was actually called, with the smallest request each time, and what came back:
+
+| key | call | result |
+| --- | --- | --- |
+| Gemini (AI Studio) | `GET /v1beta/models`, then a 5-token `generateContent` | works: `gemini-3.5-flash-lite` answered. `gemini-2.5-flash` is retired for new keys and returns 404 |
+| Groq | `GET /openai/v1/models`, then a 5-token completion | works |
+| OpenRouter | `GET /api/v1/models` | works: the key is valid and lists 435 models |
+| OpenRouter | `POST /chat/completions` on `anthropic/claude-haiku-5.5`, `x-ai/grok-4.5`, `perplexity/sonar` | **402 on all three**: "Insufficient credits. This account never purchased credits" |
+| OpenRouter | one `:free` model (`meta/muse-ember-1.1:free`) | works |
+
+The consequence for this room: OpenRouter does not make Claude, Grok or Perplexity usable.
+The key authenticates and the key budget shows 100 USD remaining, but that is a spending
+limit on the key, not credit on the account - a paid model is refused until the owner buys
+credits. Free models on OpenRouter work, but they are not the tools this list is about.
+
+Groq also lists `canopylabs/orpheus-arabic-saudi` (Arabic speech) and `whisper-large-v3-turbo`
+(transcription). Those are not ElevenLabs and no skill claims them; they are worth a look
+before buying a voice subscription.

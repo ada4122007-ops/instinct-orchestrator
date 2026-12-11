@@ -13,5 +13,9 @@ api: Perplexity API key (Sonar)
 Marked `needs_key`. The room's own researcher already searches the web and cites
 links, so this is an upgrade for citation-heavy work, not a requirement.
 
+Checked through OpenRouter on 2026-12-11: `perplexity/sonar` is listed, but the call
+returns **402 insufficient credits**. The status stays `needs_key`.
+
+
 A medical or legal fact that will be acted on is exactly when the difference between
 "the model remembers" and "the source says" matters.
