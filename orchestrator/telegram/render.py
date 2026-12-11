@@ -127,3 +127,15 @@ def render_agents(roster):
 
 def render_leader_fallback(note):
     return "🧭 القائد مش قادر يوزّع المهمة (%s). بعتها للوكيل الافتراضي." % note
+
+def render_solo_intro(agent):
+    """The one-agent room: who this bot is and what it does, in a few lines.
+
+    No leader, no @, no other agents: the owner is talking to this agent alone, so a
+    greeting or /help must read as this agent introducing itself, not as a roster.
+    """
+    lines = ["%s — %s" % (agent.name, agent.description or "وكيل في المنظومة")]
+    lines.append("")
+    lines.append("اكتب المهمة على طول وهنفذها وأرد عليك هنا.")
+    lines.append("أوامر: /status /id /queue /result <id> /cancel <id>")
+    return "\n".join(lines)

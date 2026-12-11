@@ -465,6 +465,21 @@ class Bridge(object):
     def command(self, route):
         incoming = route.incoming
         name = route.command
+        room = self._room_for(incoming)
+        if room is not None and name in ("start", "help"):
+            # One agent's own bot: introduce that agent, never the team.
+            agent = self.roster.get(room["agent"])
+            if agent is not None:
+                self._say(incoming.chat_id, render.render_solo_intro(agent),
+                          incoming.message_id, thread_id=incoming.thread_id)
+                return
+        if room is not None and name == "agents":
+            agent = self.roster.get(room["agent"])
+            if agent is not None:
+                self._say(incoming.chat_id, "%s — %s" % (agent.name,
+                                                          agent.description or ""),
+                          incoming.message_id, thread_id=incoming.thread_id)
+                return
         if name == "help":
             self._say(incoming.chat_id, render.render_help(self.roster, self.addressed_only),
                       incoming.message_id)

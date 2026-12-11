@@ -86,9 +86,12 @@ class RoomTests(unittest.TestCase):
         self.assertIn("perplexity", self.queue.last_task()[0])
 
     def test_commands_still_work_inside_an_agents_topic(self):
+        # In an agent's own room /agents names that agent, not the team.
         self.make([{"chat_id": CHAT, "thread_id": TOPIC_GEMINI, "agent": "gemini"}])
         self.say("/agents", thread_id=TOPIC_GEMINI)
-        self.assertIn("@gemini", self.api.last()["text"])
+        text = self.api.last()["text"]
+        self.assertIn("Gemini", text)
+        self.assertNotIn("@perplexity", text)
         self.assertEqual(self.queue.tasks, {})
 
     def test_the_team_room_is_unchanged_when_rooms_are_configured(self):
@@ -158,3 +161,51 @@ class SharedContextTests(unittest.TestCase):
         self.say("@perplexity دور على المصدر")
         _task_id, task = self.queue.last_task()
         self.assertIn("لخص الفصل", task["prompt"])
+
+
+class SoloGreetingTests(unittest.TestCase):
+    """In an agent's own bot the greeting is that agent's, never the team roster."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def make(self):
+        self.bridge, self.api, self.queue, self.clock = tg_support.bridge_fixture(
+            self.dir, rooms=[{"chat_id": CHAT, "agent": "gemini"}])
+
+    def say(self, text, thread_id=None):
+        self.api.push(text, thread_id=thread_id)
+        self.bridge.poll_once()
+
+    def test_start_introduces_the_agent_and_not_the_team(self):
+        self.make()
+        self.say("/start")
+        text = self.api.last()["text"]
+        self.assertIn("Gemini", text)
+        self.assertNotIn("@leader", text)
+        self.assertNotIn("@perplexity", text)
+        self.assertNotIn("القائد", text)
+
+    def test_help_in_a_solo_room_is_about_that_agent_only(self):
+        self.make()
+        self.say("/help")
+        text = self.api.last()["text"]
+        self.assertIn("Gemini", text)
+        self.assertNotIn("@manus", text)
+        self.assertIn("/status", text)
+
+    def test_agents_in_a_solo_room_names_only_this_agent(self):
+        self.make()
+        self.say("/agents")
+        text = self.api.last()["text"]
+        self.assertIn("Gemini", text)
+        self.assertNotIn("@perplexity", text)
+
+    def test_a_plain_greeting_is_a_task_not_a_roster(self):
+        self.make()
+        self.say("اهلا")
+        self.assertEqual(len(self.queue.tasks), 1)
+        self.assertNotIn("@", self.api.last()["text"].split("\n")[0])
