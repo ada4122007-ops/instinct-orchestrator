@@ -1,0 +1,61 @@
+name: gemini-quality-probe
+# Answers one prompt twice: the model the bots used before (gemini-3.1-flash-lite
+# with the old soul) and the model they use now (gemini-3.5-flash with the rewritten
+# soul). It prints the two replies so a change in answer quality is visible, and
+# nothing else: no key is echoed, and the prompt is only the one dispatched.
+on:
+  workflow_dispatch:
+    inputs:
+      prompt:
+        description: The message to answer, as the owner would type it
+        required: true
+        default: "اهلا. عايز أعرف الفرق بين artery و vein بسرعة، وعندي امتحان بكرة"
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Ask both models
+        env:
+          KEY: ${{ secrets.GEMINI_API_KEY }}
+          PROMPT: ${{ inputs.prompt }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, urllib.request, urllib.error
+
+          key = os.environ["KEY"]
+          prompt = os.environ["PROMPT"]
+          old_soul = subprocess.run(
+              ["git", "show", "HEAD~1:agents/souls/gemini.md"],
+              capture_output=True, text=True).stdout or "You are a helpful agent."
+          new_soul = open("agents/souls/gemini.md").read()
+
+          def ask(model, soul):
+              body = {"systemInstruction": {"parts": [{"text": soul}]},
+                      "contents": [{"role": "user", "parts": [{"text": prompt}]}]}
+              req = urllib.request.Request(
+                  "https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent" % model,
+                  data=json.dumps(body).encode(),
+                  headers={"x-goog-api-key": key, "Content-Type": "application/json"})
+              try:
+                  with urllib.request.urlopen(req, timeout=90) as r:
+                      doc = json.loads(r.read().decode())
+                  parts = doc["candidates"][0]["content"]["parts"]
+                  return "".join(p.get("text", "") for p in parts).strip() or "(empty reply)"
+              except urllib.error.HTTPError as e:
+                  return "HTTP %s: %s" % (e.code, e.read().decode("utf-8", "replace")[:200])
+              except Exception as e:
+                  return "%s: %s" % (type(e).__name__, e)
+
+          for label, model, soul in (
+                  ("BEFORE  gemini-3.1-flash-lite + old soul", "gemini-3.1-flash-lite", old_soul),
+                  ("AFTER   gemini-3.5-flash + new soul", "gemini-3.5-flash", new_soul)):
+              print("=====", label)
+              print(ask(model, soul))
+              print()
+          PY
