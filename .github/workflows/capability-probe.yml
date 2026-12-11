@@ -29,27 +29,19 @@ jobs:
           DIR="$RUNNER_TEMP/probe"
           mkdir -p "$DIR"
           export MODEL_USAGE_LOG="$DIR/model_usage.jsonl"
+          # The same builder the room uses, so the probe runs the room's own config.
           python3 - "$DIR" <<'PY'
-          import json, os, sys
+          import os, sys
+          sys.path.insert(0, os.getcwd())
+          sys.path.insert(0, os.path.join(os.getcwd(), "scripts"))
+          import service_config
           d = sys.argv[1]
-          model_env = ["PATH", "HOME", "TMPDIR", "GEMINI_API_KEY", "GEMINI_MODELS",
-                       "EXTRA_PROVIDERS", "CLOUDFLARE_BASE_URL", "CLOUDFLARE_API_KEY",
-                       "CLOUDFLARE_MODELS", "OPENROUTER_API_KEY", "OPENROUTER_MODELS",
-                       "MODEL_USAGE_LOG"]
-          doc = {"base_dir": os.path.join(d, "data"), "model": "auto", "workers": 1,
-                 "poll_interval": 0.2, "attempt_timeout": 240, "max_attempts": 2,
-                 "shutdown_grace": 20, "exit_when_idle": True,
-                 "extra_workers": [
-                     {"id": "chatgpt", "capabilities": ["chatgpt"],
-                      "command": ["python3", "examples/cli_worker.py", "--", "python3",
-                                  "scripts/model_task.py",
-                                  "cloudflare/@cf/openai/gpt-oss-120b", "{prompt}"],
-                      "env_allow": model_env, "timeout": 300},
-                     {"id": "manus", "capabilities": ["manus"],
-                      "command": ["python3", "examples/cli_worker.py", "--", "python3",
-                                  "scripts/web_task.py", "{prompt}"],
-                      "env_allow": model_env, "timeout": 600},
-                 ]}
+          doc = service_config.build(os.path.join(d, "state"))
+          doc["base_dir"] = os.path.join(d, "data")
+          doc["exit_when_idle"] = True
+          doc["poll_interval"] = 0.2
+          doc["attempt_timeout"] = 240
+          import json
           json.dump(doc, open(os.path.join(d, "service.json"), "w"), indent=1)
           PY
           # The queue takes a task file with the capability it needs; the CLI submit
