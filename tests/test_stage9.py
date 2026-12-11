@@ -531,3 +531,59 @@ class TestOpenRouterDefaults(unittest.TestCase):
         specs, _ = alt_provider_specs({"EXTRA_PROVIDERS": "openrouter", "OPENROUTER_API_KEY": "k",
                                        "OPENROUTER_MODELS": "x:free"})
         self.assertEqual(specs[0]["models"], ["x:free"])
+
+
+class TestCohereClient(unittest.TestCase):
+    """Cohere v2/chat is not OpenAI-shaped, so it has its own client. These hold the
+    parsing, the error taxonomy and the chain wiring without touching the network."""
+
+    class _Resp(object):
+        def __init__(self, payload):
+            self._payload = payload
+
+        def read(self):
+            return self._payload
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def test_a_v2_chat_reply_becomes_the_answer_text(self):
+        from orchestrator.modelclient import CohereClient
+        body = json.dumps({"message": {"content": [{"type": "text", "text": "تمام"}]}}).encode()
+        c = CohereClient(api_key="k", opener=lambda req, timeout=None: self._Resp(body))
+        self.assertEqual(c.generate("hi"), "تمام")
+
+    def test_a_missing_key_fails_as_auth_not_as_a_call(self):
+        from orchestrator.modelclient import CohereClient, ModelAuthError
+        c = CohereClient(api_key=None, key_env="COHERE_TEST_EMPTY")
+        with self.assertRaises(ModelAuthError):
+            c.generate("hi")
+
+    def test_a_429_is_retryable_and_a_400_is_not(self):
+        import urllib.error
+        from orchestrator.modelclient import CohereClient, ModelAPIError
+
+        def boom(code):
+            def opener(req, timeout=None):
+                raise urllib.error.HTTPError("u", code, "e", {}, None)
+            return opener
+
+        with self.assertRaises(ModelAPIError) as e:
+            CohereClient(api_key="k", opener=boom(429)).generate("hi")
+        self.assertEqual(e.exception.kind, "retryable")
+        self.assertEqual(e.exception.status, 429)
+        with self.assertRaises(ModelAPIError) as e2:
+            CohereClient(api_key="k", opener=boom(400)).generate("hi")
+        self.assertNotEqual(e2.exception.kind, "retryable")
+
+    def test_cohere_is_a_configured_provider_in_the_room(self):
+        from orchestrator.service import build_client
+        env = {"EXTRA_PROVIDERS": "cohere", "COHERE_API_KEY": "k", "GEMINI_API_KEY": ""}
+        client = build_client({"model": "auto", "mock_reply": None, "mock_delay": 0.0}, env)
+        entries = getattr(client, "entries", [])
+        self.assertTrue(entries)
+        made = entries[0]["make"]()
+        self.assertEqual(made.name, "cohere")

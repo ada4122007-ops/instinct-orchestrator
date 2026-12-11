@@ -31,7 +31,7 @@ WANTED = [
     "groq-whisper", "groq-tts",
     # added 2026-12-11 after testing the free alternatives for real
     "edge-tts", "github-models", "mistral", "cerebras", "deepseek",
-    "cloudflare-workers-ai",
+    "cloudflare-workers-ai", "cohere",
 ]
 
 

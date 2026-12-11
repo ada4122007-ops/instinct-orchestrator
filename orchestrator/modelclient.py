@@ -694,6 +694,81 @@ def unwrap_json_text(text):
     return stripped
 
 
+class CohereClient(ModelClient):
+    """Cohere v2/chat, which is not OpenAI-shaped, so it gets its own small client.
+
+    Trial keys are free and rate limited; the key comes from COHERE_API_KEY unless
+    another variable is named. No third-party packages, same error taxonomy as the
+    other clients so the fallback chain treats it like any other provider."""
+
+    name = "cohere"
+    ENDPOINT = "https://api.cohere.com/v2/chat"
+
+    def __init__(self, model="command-a-plus", api_key=None, key_env="COHERE_API_KEY",
+                 provider="cohere", opener=None, default_timeout=DEFAULT_TIMEOUT):
+        self.model = model
+        self.provider = provider
+        self.key_env = key_env
+        self._api_key = api_key
+        self._opener = opener or urllib.request.urlopen
+        self.default_timeout = float(default_timeout)
+
+    def last_call(self):
+        return {"model": self.model, "provider": self.provider, "skipped": []}
+
+    def _key(self):
+        if self._api_key:
+            return self._api_key
+        return (os.environ.get(self.key_env or "", "").strip()) or None
+
+    def generate(self, prompt, *, timeout=None):
+        key = self._key()
+        if not key:
+            raise ModelAuthError("no Cohere key in %s" % (self.key_env or "COHERE_API_KEY"))
+        body = json.dumps({"model": self.model,
+                           "messages": [{"role": "user", "content": prompt}]}).encode("utf-8")
+        req = urllib.request.Request(
+            self.ENDPOINT, data=body, method="POST",
+            headers={"Authorization": "Bearer " + key, "Content-Type": "application/json",
+                     "Accept": "application/json"})
+        try:
+            with self._opener(req, timeout=float(timeout or self.default_timeout)) as r:
+                raw = r.read()
+        except urllib.error.HTTPError as e:
+            detail = ""
+            try:
+                detail = e.read().decode("utf-8", "replace")[:400]
+            except Exception:  # noqa: BLE001 - the detail is best effort
+                pass
+            if e.code in (401, 403):
+                raise ModelAuthError("cohere rejected the key: %s" % detail)
+            if e.code == 429 or e.code >= 500:
+                err = ModelAPIError("cohere http %s: %s" % (e.code, detail))
+                err.status = e.code
+                raise err
+            err = ModelAPIError("cohere http %s: %s" % (e.code, detail))
+            err.status = e.code
+            err.kind = "permanent"
+            raise err
+        except (socket.timeout, TimeoutError) as e:
+            raise ModelTimeout("cohere timed out: %s" % e)
+        except urllib.error.URLError as e:
+            raise ModelAPIError("cohere unreachable: %s" % e)
+        try:
+            doc = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as e:
+            raise MalformedModelOutput("cohere reply is not JSON: %r" % e)
+        message = doc.get("message") if isinstance(doc, dict) else None
+        parts = (message or {}).get("content") if isinstance(message, dict) else None
+        text = ""
+        if isinstance(parts, list):
+            text = "".join(p.get("text", "") for p in parts
+                           if isinstance(p, dict) and p.get("type") in (None, "text"))
+        if not text.strip():
+            raise EmptyModelResponse("cohere reply contained no text")
+        return text.strip()
+
+
 class FallbackChain(ModelClient):
     """Ordered (provider, model) entries. A call goes to the first live entry; on a walkable
     failure (see _walkable) it moves to the next. last_call() (per thread) gives the provider and
@@ -890,6 +965,8 @@ class GeminiFallbackClient(FallbackChain):
 PROVIDER_PRESETS = {
     "groq": {"base_url": "https://api.groq.com/openai/v1", "key_env": "GROQ_API_KEY",
              "models": ["openai/gpt-oss-120b"]},
+    "cohere": {"base_url": "https://api.cohere.com/v2", "key_env": "COHERE_API_KEY",
+               "models": ["command-a-plus"]},
     "openrouter": {"base_url": "https://openrouter.ai/api/v1", "key_env": "OPENROUTER_API_KEY",
                    "models": ["nvidia/nemotron-3.5-super-vl:free", "baidu/ernie-5.5-flash-preview:free",
                               "google/gemma-4-31b-it:free"]},

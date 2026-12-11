@@ -75,7 +75,8 @@ import time
 from .agent import ModelWorker, RESULT_ACCEPTANCE
 from .modelclient import (GeminiModelClient, GeminiFallbackClient, MockModelClient, DEFAULT_KEY_ENV,
                           DEFAULT_MODEL_CHAIN, parse_model_list, FallbackChain, OpenAICompatClient,
-                          alt_provider_specs, retry_policy_from as model_retry_policy_from)
+                          alt_provider_specs, CohereClient,
+                          retry_policy_from as model_retry_policy_from)
 from .orchestrator import Orchestrator, OwnershipError
 from .policy import RetryPolicy
 from . import redact as _redact_mod
@@ -405,6 +406,12 @@ def build_client(cfg, environ=None):
                    for m in models]
         for sp in specs:
             for m in sp["models"]:
+                if str(sp["provider"]).lower() == "cohere":
+                    # Cohere v2/chat is not OpenAI-shaped: its own client, same chain.
+                    entries.append({"provider": sp["provider"], "model": m,
+                                    "make": (lambda sp=sp, m=m: CohereClient(
+                                        model=m, api_key=sp["key"], key_env=sp["key_env"]))})
+                    continue
                 entries.append({"provider": sp["provider"], "model": m,
                                 "make": (lambda sp=sp, m=m: OpenAICompatClient(
                                     unwrap_text=True,
