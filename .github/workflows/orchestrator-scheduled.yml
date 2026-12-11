@@ -30,6 +30,9 @@ jobs:
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
       OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      # The state branch is public, so its snapshot is sealed with this key.
+      # Generate once with: openssl rand -base64 32
+      ORCH_STATE_KEY: ${{ secrets.ORCH_STATE_KEY }}
     steps:
       - uses: actions/checkout@v4
 
@@ -37,6 +40,14 @@ jobs:
         run: |
           if [ -z "$GEMINI_API_KEY" ] && [ -z "$GROQ_API_KEY" ] && [ -z "$OPENROUTER_API_KEY" ]; then
             echo "::error::No model key is set. Add GEMINI_API_KEY under Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+          if [ -z "${ORCH_STATE_KEY:-}" ]; then
+            echo "::error::ORCH_STATE_KEY is not set. The state branch is in a public repository and must hold a sealed snapshot. Generate a key with 'openssl rand -base64 32', add it as ORCH_STATE_KEY, and run scripts/orch_state_migrate.sh once."
+            exit 1
+          fi
+          if [ ${#ORCH_STATE_KEY} -lt 32 ]; then
+            echo "::error::ORCH_STATE_KEY is shorter than 32 characters."
             exit 1
           fi
           python3 --version
@@ -49,9 +60,18 @@ jobs:
           echo "CONFIG=$RUNNER_TEMP/config.json" >> "$GITHUB_ENV"
           echo "LOG=$RUNNER_TEMP/service.log" >> "$GITHUB_ENV"
           mkdir -p "$STATE_DIR"
+          SEALED="$RUNNER_TEMP/sealed"
+          mkdir -p "$SEALED"
+          echo "SEALED=$SEALED" >> "$GITHUB_ENV"
           if git fetch --depth 1 origin "refs/heads/$STATE_BRANCH:refs/remotes/origin/$STATE_BRANCH" 2>/dev/null; then
-            git archive "origin/$STATE_BRANCH" | tar -x -C "$STATE_DIR"
-            echo "restored $(du -sh "$STATE_DIR" | cut -f1) of state from $STATE_BRANCH"
+            git show "origin/$STATE_BRANCH:state.tar.gz.enc" > "$SEALED/state.tar.gz.enc" 2>/dev/null || true
+            git show "origin/$STATE_BRANCH:state.tar.gz.enc.hmac" > "$SEALED/state.tar.gz.enc.hmac" 2>/dev/null || true
+            if [ ! -s "$SEALED/state.tar.gz.enc" ]; then
+              echo "::error::$STATE_BRANCH still holds plaintext and no sealed snapshot. Run scripts/orch_state_migrate.sh once (DRY_RUN=1 first), then re-run this job. Refusing to read or overwrite plaintext state."
+              exit 1
+            fi
+            TG_STATE_KEY="$ORCH_STATE_KEY" sh scripts/telegram_state_crypto.sh open "$SEALED/state.tar.gz.enc" "$STATE_DIR"
+            echo "restored $(du -sh "$STATE_DIR" | cut -f1) of sealed state from $STATE_BRANCH"
           else
             echo "::notice::no $STATE_BRANCH branch yet: this run starts from empty state"
           fi
@@ -83,7 +103,7 @@ jobs:
       - name: Check no key reached the log
         if: always()
         run: |
-          for name in GEMINI_API_KEY GROQ_API_KEY OPENROUTER_API_KEY; do
+          for name in GEMINI_API_KEY GROQ_API_KEY OPENROUTER_API_KEY ORCH_STATE_KEY; do
             value=$(printenv "$name" || true)
             if [ -n "$value" ] && [ -f "$LOG" ] && grep -qF -- "$value" "$LOG"; then
               echo "::error::$name appears in the service log"
@@ -105,17 +125,33 @@ jobs:
             echo "::warning::no state directory to save"
             exit 0
           fi
+          # Seal into a staging directory and commit that, so the plaintext state never
+          # enters a git object in this repository.
+          TG_STATE_KEY="$ORCH_STATE_KEY" sh scripts/telegram_state_crypto.sh seal "$STATE_DIR" "$SEALED/state.tar.gz.enc"
           export GIT_INDEX_FILE="$RUNNER_TEMP/state.index"
           export GIT_AUTHOR_NAME="orchestrator-bot"
           export GIT_AUTHOR_EMAIL="orchestrator-bot@users.noreply.github.com"
           export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME"
           export GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
-          git --work-tree="$STATE_DIR" add -A
+          git --work-tree="$SEALED" add -A
           tree=$(git write-tree)
           stamp=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
           commit=$(git commit-tree "$tree" -m "state: ${stamp} (run ${GITHUB_RUN_ID})")
           git push --force origin "$commit:refs/heads/$STATE_BRANCH"
           echo "saved state ${commit} to $STATE_BRANCH"
+
+      - name: Seal the results for the artifact
+        if: always() && steps.dbcheck.outcome == 'success'
+        run: |
+          set -eu
+          if [ ! -d "$STATE_DIR/data/results" ]; then
+            echo "::notice::no results to seal"
+            exit 0
+          fi
+          # Artifacts of a public repository are readable by anyone who can read the
+          # repository, so the results leave the runner sealed like the branch is.
+          TG_STATE_KEY="$ORCH_STATE_KEY" sh scripts/telegram_state_crypto.sh seal \
+            "$STATE_DIR/data/results" "$RUNNER_TEMP/results.tar.gz.enc"
 
       - name: Keep the results and the log
         if: always()
@@ -123,7 +159,8 @@ jobs:
         with:
           name: orchestrator-run-${{ github.run_id }}
           path: |
-            ${{ runner.temp }}/orchestrator-state/data/results
+            ${{ runner.temp }}/results.tar.gz.enc
+            ${{ runner.temp }}/results.tar.gz.enc.hmac
             ${{ runner.temp }}/service.log
           if-no-files-found: warn
           retention-days: 14

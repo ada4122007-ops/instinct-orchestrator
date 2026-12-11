@@ -125,7 +125,7 @@ jobs:
         if: always()
         run: |
           rc=0
-          for name in TELEGRAM_ROOM_BOT_TOKEN GEMINI_API_KEY GROQ_API_KEY OPENROUTER_API_KEY; do
+          for name in TELEGRAM_ROOM_BOT_TOKEN GEMINI_API_KEY GROQ_API_KEY OPENROUTER_API_KEY TG_STATE_KEY; do
             value=$(printenv "$name" || true)
             if [ -n "$value" ]; then
               for f in "$STATE_DIR/room.log" "$STATE_DIR/telegram.log"; do
@@ -178,6 +178,19 @@ jobs:
           git push --force origin "$commit:refs/heads/$STATE_BRANCH"
           echo "saved state ${commit} to $STATE_BRANCH"
 
+      - name: Seal the results for the artifact
+        if: always()
+        run: |
+          set -eu
+          if [ ! -d "$STATE_DIR/data/results" ]; then
+            echo "::notice::no results to seal"
+            exit 0
+          fi
+          # Artifacts of a public repository are readable by anyone who can read the
+          # repository, so the results leave the runner sealed like the branch is.
+          sh scripts/telegram_state_crypto.sh seal "$STATE_DIR/data/results" \
+            "$RUNNER_TEMP/results.tar.gz.enc"
+
       - name: Keep the log
         if: always()
         uses: actions/upload-artifact@v4
@@ -186,6 +199,7 @@ jobs:
           path: |
             ${{ runner.temp }}/telegram-state/room.log
             ${{ runner.temp }}/telegram-state/telegram.log
-            ${{ runner.temp }}/telegram-state/data/results
+            ${{ runner.temp }}/results.tar.gz.enc
+            ${{ runner.temp }}/results.tar.gz.enc.hmac
           if-no-files-found: warn
           retention-days: 14

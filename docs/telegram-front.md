@@ -121,7 +121,8 @@ What the workflow needs set (Settings > Secrets and variables > Actions):
 | name | kind | what it is |
 | --- | --- | --- |
 | `TELEGRAM_ROOM_BOT_TOKEN` | secret | the room's own bot, from @BotFather |
-| `TG_STATE_KEY` | secret | the snapshot key: `openssl rand -base64 32` |
+| `TG_STATE_KEY` | secret | the room's snapshot key: `openssl rand -base64 32` |
+| `ORCH_STATE_KEY` | secret | the service's own snapshot key, separate from the room's (DEPLOY.md section 10) |
 | `GEMINI_API_KEY` (or `GROQ_API_KEY` / `OPENROUTER_API_KEY`) | secret | the leader's model and the workers |
 | `TG_ALLOWED_CHATS` | variable | the room id, e.g. `-1005706228906` |
 | `TG_ALLOWED_USERS` | variable | who may command it (the owner's user id) |
