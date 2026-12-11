@@ -169,7 +169,8 @@ class FakeQueue(object):
 
 def bridge_fixture(tmpdir, *, generate=None, allowed_users=(555,), addressed_only=True,
                    default_agent="gemini", api=None, queue=None, clock=None,
-                   roster_path=TEAM, state_name="state.json", rooms=None):
+                   roster_path=TEAM, state_name="state.json", rooms=None,
+                   context_messages=15):
     """A bridge wired to in-process doubles, with the real roster and real souls."""
     from orchestrator.telegram import roster as roster_mod
     from orchestrator.telegram.bridge import Bridge, State
@@ -183,7 +184,7 @@ def bridge_fixture(tmpdir, *, generate=None, allowed_users=(555,), addressed_onl
     state = State(os.path.join(tmpdir, state_name))
     bridge = Bridge(api, queue, team, leader, state,
                     allowed_chats=[-1005706228906], allowed_users=allowed_users,
-                    rooms=rooms,
+                    rooms=rooms, context_messages=context_messages,
                     bot_username=api.username, bot_id=api.bot_id,
                     addressed_only=addressed_only, poll_timeout=1, max_pending=5,
                     task_timeout=600, stall_notice=60, send_interval=0.0,

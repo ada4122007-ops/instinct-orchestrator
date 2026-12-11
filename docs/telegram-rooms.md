@@ -30,9 +30,15 @@ what makes the migration safe: adding rooms changes nothing that already works.
 - Commands (`/agents`, `/result`, `/cancel`, `/help`) still work inside an
   agent's topic.
 
-## Isolation
+## Shared context (the owner's rule, 2026-12-11)
 
-- The answer goes back to the same `thread_id` the task came from; the pending
+The room exists to share: routing decides **who answers**, never **who sees**. Every
+agent's task prompt carries a `ROOM CONTEXT` block with the last `context_messages`
+messages from the whole room (default 15, `0` switches it off), each labelled with
+the topic it came from. So an agent working in one topic knows what was asked and
+answered in another.
+
+- The answer still goes back to the same `thread_id` the task came from; the pending
   entry stores it, so a restart does not lose the topic.
 - Each room's tasks are separate entries in the queue with the room's key, so one
   agent's task never answers in another agent's topic.
@@ -52,6 +58,9 @@ what makes the migration safe: adding rooms changes nothing that already works.
 
 `tests/test_telegram_rooms.py` holds the behaviour: a topic message reaches its
 agent with no mention; the answer returns to the same topic; two topics are two
-agents and never mix; an unlisted topic still needs an `@`; a whole-chat room
-answers any topic; a specific topic wins over the whole chat; commands still work;
-the team room is unchanged; `allowed_users` on a room is enforced.
+agents and their answers never mix; an unlisted topic still needs an `@`; a
+whole-chat room answers any topic; a specific topic wins over the whole chat;
+commands still work; the team room is unchanged; `allowed_users` on a room is
+enforced; and `SharedContextTests` proves the shared context - an agent in one
+topic sees a message written in another, each line says which topic it came from,
+the block can be switched off, and the team room shares it too.

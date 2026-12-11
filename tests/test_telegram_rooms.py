@@ -106,3 +106,55 @@ class RoomTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SharedContextTests(unittest.TestCase):
+    """The owner wants one shared context: every agent sees what was asked in the
+    room, whichever topic it came from. Routing decides who answers, not who sees."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def make(self, **kw):
+        self.bridge, self.api, self.queue, self.clock = tg_support.bridge_fixture(
+            self.dir, **kw)
+
+    def say(self, text, thread_id=None):
+        self.api.push(text, thread_id=thread_id)
+        self.bridge.poll_once()
+
+    def test_an_agent_in_one_topic_sees_a_message_from_another_topic(self):
+        self.make(rooms=[{"chat_id": CHAT, "thread_id": TOPIC_GEMINI, "agent": "gemini"},
+                         {"chat_id": CHAT, "thread_id": TOPIC_PERPLEXITY, "agent": "perplexity"}])
+        self.say("المهمة الأولى: لخص الفصل الأول", thread_id=TOPIC_GEMINI)
+        self.say("كمل من اللي قبله", thread_id=TOPIC_PERPLEXITY)
+        _task_id, task = self.queue.last_task()
+        self.assertIn("ROOM CONTEXT", task["prompt"])
+        self.assertIn("لخص الفصل الأول", task["prompt"])
+
+    def test_the_context_carries_the_topic_each_message_came_from(self):
+        self.make(rooms=[{"chat_id": CHAT, "thread_id": TOPIC_GEMINI, "agent": "gemini"}])
+        self.say("سؤال في topic gemini", thread_id=TOPIC_GEMINI)
+        self.say("سؤال في topic تاني", thread_id=99)
+        self.say("مهمة", thread_id=TOPIC_GEMINI)
+        _task_id, task = self.queue.last_task()
+        self.assertIn("topic %d" % TOPIC_GEMINI, task["prompt"])
+        self.assertIn("topic 99", task["prompt"])
+
+    def test_the_context_can_be_switched_off(self):
+        self.make(context_messages=0,
+                  rooms=[{"chat_id": CHAT, "thread_id": TOPIC_GEMINI, "agent": "gemini"}])
+        self.say("رسالة قديمة", thread_id=TOPIC_GEMINI)
+        self.say("مهمة", thread_id=TOPIC_GEMINI)
+        _task_id, task = self.queue.last_task()
+        self.assertNotIn("ROOM CONTEXT", task["prompt"])
+
+    def test_the_team_room_shares_context_too(self):
+        self.make()
+        self.say("@gemini لخص الفصل")
+        self.say("@perplexity دور على المصدر")
+        _task_id, task = self.queue.last_task()
+        self.assertIn("لخص الفصل", task["prompt"])

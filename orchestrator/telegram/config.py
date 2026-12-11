@@ -15,7 +15,7 @@ KNOWN = frozenset({
     "allowed_users", "addressed_only", "roster", "state_file", "poll_timeout",
     "max_pending", "task_timeout", "stall_notice", "send_interval", "default_agent",
     "leader", "redact_env", "log_file", "room_note", "token_guard", "skills_dir",
-    "rooms",
+    "rooms", "context_messages",
 })
 
 DEFAULTS = {
@@ -161,6 +161,7 @@ def load(path):
                                      allow_empty=False)
     cfg["allowed_users"] = _int_list(cfg.get("allowed_users"), "allowed_users")
     cfg["rooms"] = _rooms(cfg.get("rooms"))
+    cfg["context_messages"] = int(_number(cfg.get("context_messages"), "context_messages", 15))
     cfg["addressed_only"] = bool(cfg["addressed_only"])
     cfg["poll_timeout"] = int(_number(cfg.get("poll_timeout"), "poll_timeout", 25))
     if not (1 <= cfg["poll_timeout"] <= 50):
