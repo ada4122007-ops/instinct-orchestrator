@@ -82,7 +82,7 @@ jobs:
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           EXTRA_PROVIDERS: openrouter
-          OPENROUTER_MODELS: "nvidia/nemotron-3.5-super-vl:free,google/gemma-4-31b-it:free"
+          OPENROUTER_MODELS: "meta/muse-ember-1.1:free"
           GEMINI_API_KEY: ""
         run: |
           python3 - <<'PY2'
@@ -93,7 +93,7 @@ jobs:
           client = build_client({"model": "auto", "mock_reply": None, "mock_delay": 0.0}, os.environ)
           print("client:", type(client).__name__)
           try:
-              out = client.generate("اكتب سطر واحد بالعربي عن البحر", timeout=90)
+              out = client.generate("لخص في سطرين بالعربي أهمية شرب الماء في الصيف", timeout=90)
               print("answer length:", len(out or ""))
               print("answer head:", (out or "")[:120])
           except Exception as e:
