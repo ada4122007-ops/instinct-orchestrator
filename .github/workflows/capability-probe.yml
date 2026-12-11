@@ -70,6 +70,10 @@ jobs:
               print("submitted", tid, requires)
           PY
           timeout 600 python3 -m orchestrator.service "$DIR/service.json" > "$DIR/service.log" 2>&1 || true
+          echo "===== service log"
+          tail -40 "$DIR/service.log" || true
+          echo "===== inbox / results tree"
+          ls -la "$DIR/data/inbox" "$DIR/data/inbox/rejected" "$DIR/data/results" 2>&1 | head -30
           echo "===== results"
           python3 - "$DIR" <<'PY'
           import glob, json, os, sys
