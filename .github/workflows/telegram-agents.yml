@@ -1,10 +1,12 @@
 name: telegram-agents
 # One bot per agent, one poller per bot, direct messages only.
 #
-# The owner's design (2026-12-11): he talks to each agent on its own, in the bot's
+# The owner's design (2026-12-11): he talks to each agent on its own, in that bot's
 # private chat. No group, no topics, no leader, no @: a message to an agent's bot is
-# that agent's task. Every agent gets its own token, its own state branch and its own
-# concurrency group, so two agents can never poll the same token or share state.
+# that agent's task. Each agent has its own token secret, its own state branch and its
+# own concurrency group, so two agents can never poll the same token or share state.
+# A job whose token secret is still empty says so and stops - adding a bot later needs
+# no change here beyond the secret.
 on:
   workflow_dispatch:
     inputs:
@@ -14,24 +16,15 @@ on:
         default: "300"
 permissions:
   contents: write
-concurrency:
-  # One poller per agent, never two on the same token.
-  group: telegram-agent-${{ matrix.agent }}
-  cancel-in-progress: false
 jobs:
-  agent:
-    strategy:
-      fail-fast: false
-      matrix:
-        # token: the secret holding that agent's bot token. state: its own branch.
-        include:
-          - agent: gemini
-            handle: gemini
-            token: ${{ secrets.TELEGRAM_BOT_GEMINI }}
+  gemini:
+    concurrency:
+      group: telegram-agent-gemini
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 340
     env:
-      STATE_BRANCH: agent-state-${{ matrix.agent }}
+      STATE_BRANCH: agent-state-gemini
       STATE_REPO: ${{ vars.TG_STATE_REPO }}
       STATE_TOKEN: ${{ secrets.TG_STATE_TOKEN }}
       TG_STATE_KEY: ${{ secrets.TG_STATE_KEY }}
@@ -41,10 +34,9 @@ jobs:
       # Direct messages only: the owner's own chat, and nobody else.
       TG_ALLOWED_CHATS: ${{ vars.TG_OWNER_ID }}
       TG_ALLOWED_USERS: ${{ vars.TG_OWNER_ID }}
-      # One agent per chat: every message in the owner's DM is this agent's task.
       TG_LEADER: "0"
-      TG_DEFAULT_AGENT: ${{ matrix.handle }}
-      TELEGRAM_BOT_TOKEN: ${{ matrix.token }}
+      TG_DEFAULT_AGENT: gemini
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_GEMINI }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
       OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
@@ -55,12 +47,14 @@ jobs:
       OPENROUTER_MODELS: "meta/muse-ember-1.1:free,nvidia/nemotron-3.5-super-vl:free"
     steps:
       - uses: actions/checkout@v4
-      - name: Check the agent is configured
+      - name: Is gemini connected yet?
+        id: ready
         run: |
           set -eu
           if [ -z "${TELEGRAM_BOT_TOKEN:-}" ]; then
-            echo "::error::${{ matrix.agent }} has no bot token yet (secret TELEGRAM_BOT_${{ matrix.agent }}). Nothing to poll."
-            exit 1
+            echo "::notice::gemini has no bot token yet (secret TELEGRAM_BOT_GEMINI); nothing to poll."
+            echo "run=no" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
           if [ -z "${TG_ALLOWED_CHATS:-}" ]; then
             echo "::error::vars.TG_OWNER_ID is not set: it is the owner's Telegram user id."
@@ -70,8 +64,226 @@ jobs:
             echo "::error::TG_STATE_KEY is not set; the state branch must be sealed."
             exit 1
           fi
-      - name: Run the agent
-        # One room: the owner's own chat, answered by this agent and nobody else.
+          echo "run=yes" >> "$GITHUB_OUTPUT"
+      - name: Run gemini
+        if: steps.ready.outputs.run == 'yes'
         env:
-          TG_ROOMS: '[{"chat_id": ${{ vars.TG_OWNER_ID }}, "agent": "${{ matrix.handle }}"}]'
+          # One room: the owner's own chat, answered by this agent and nobody else.
+          TG_ROOMS: '[{"chat_id": ${{ vars.TG_OWNER_ID }}, "agent": "gemini"}]'
+        run: sh scripts/telegram_room_run.sh
+  perplexity:
+    concurrency:
+      group: telegram-agent-perplexity
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    env:
+      STATE_BRANCH: agent-state-perplexity
+      STATE_REPO: ${{ vars.TG_STATE_REPO }}
+      STATE_TOKEN: ${{ secrets.TG_STATE_TOKEN }}
+      TG_STATE_KEY: ${{ secrets.TG_STATE_KEY }}
+      SESSION_SECONDS: ${{ github.event.inputs.session_seconds || '300' }}
+      CHECKPOINT_EVERY: "300"
+      CHECKPOINT_CMD: "sh scripts/telegram_room_checkpoint.sh"
+      # Direct messages only: the owner's own chat, and nobody else.
+      TG_ALLOWED_CHATS: ${{ vars.TG_OWNER_ID }}
+      TG_ALLOWED_USERS: ${{ vars.TG_OWNER_ID }}
+      TG_LEADER: "0"
+      TG_DEFAULT_AGENT: perplexity
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_PERPLEXITY }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      EXTRA_PROVIDERS: cloudflare,openrouter
+      CLOUDFLARE_BASE_URL: https://ai-gateway.ada4122007.workers.dev/v1
+      CLOUDFLARE_API_KEY: ${{ secrets.CLOUDFLARE_AI_TOKEN }}
+      CLOUDFLARE_MODELS: "@cf/openai/gpt-oss-120b,@cf/zai-org/glm-4.7-flash"
+      OPENROUTER_MODELS: "meta/muse-ember-1.1:free,nvidia/nemotron-3.5-super-vl:free"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Is perplexity connected yet?
+        id: ready
+        run: |
+          set -eu
+          if [ -z "${TELEGRAM_BOT_TOKEN:-}" ]; then
+            echo "::notice::perplexity has no bot token yet (secret TELEGRAM_BOT_PERPLEXITY); nothing to poll."
+            echo "run=no" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "${TG_ALLOWED_CHATS:-}" ]; then
+            echo "::error::vars.TG_OWNER_ID is not set: it is the owner's Telegram user id."
+            exit 1
+          fi
+          if [ -z "${TG_STATE_KEY:-}" ]; then
+            echo "::error::TG_STATE_KEY is not set; the state branch must be sealed."
+            exit 1
+          fi
+          echo "run=yes" >> "$GITHUB_OUTPUT"
+      - name: Run perplexity
+        if: steps.ready.outputs.run == 'yes'
+        env:
+          # One room: the owner's own chat, answered by this agent and nobody else.
+          TG_ROOMS: '[{"chat_id": ${{ vars.TG_OWNER_ID }}, "agent": "perplexity"}]'
+        run: sh scripts/telegram_room_run.sh
+  chatgpt:
+    concurrency:
+      group: telegram-agent-chatgpt
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    env:
+      STATE_BRANCH: agent-state-chatgpt
+      STATE_REPO: ${{ vars.TG_STATE_REPO }}
+      STATE_TOKEN: ${{ secrets.TG_STATE_TOKEN }}
+      TG_STATE_KEY: ${{ secrets.TG_STATE_KEY }}
+      SESSION_SECONDS: ${{ github.event.inputs.session_seconds || '300' }}
+      CHECKPOINT_EVERY: "300"
+      CHECKPOINT_CMD: "sh scripts/telegram_room_checkpoint.sh"
+      # Direct messages only: the owner's own chat, and nobody else.
+      TG_ALLOWED_CHATS: ${{ vars.TG_OWNER_ID }}
+      TG_ALLOWED_USERS: ${{ vars.TG_OWNER_ID }}
+      TG_LEADER: "0"
+      TG_DEFAULT_AGENT: chatgpt
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_CHATGPT }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      EXTRA_PROVIDERS: cloudflare,openrouter
+      CLOUDFLARE_BASE_URL: https://ai-gateway.ada4122007.workers.dev/v1
+      CLOUDFLARE_API_KEY: ${{ secrets.CLOUDFLARE_AI_TOKEN }}
+      CLOUDFLARE_MODELS: "@cf/openai/gpt-oss-120b,@cf/zai-org/glm-4.7-flash"
+      OPENROUTER_MODELS: "meta/muse-ember-1.1:free,nvidia/nemotron-3.5-super-vl:free"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Is chatgpt connected yet?
+        id: ready
+        run: |
+          set -eu
+          if [ -z "${TELEGRAM_BOT_TOKEN:-}" ]; then
+            echo "::notice::chatgpt has no bot token yet (secret TELEGRAM_BOT_CHATGPT); nothing to poll."
+            echo "run=no" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "${TG_ALLOWED_CHATS:-}" ]; then
+            echo "::error::vars.TG_OWNER_ID is not set: it is the owner's Telegram user id."
+            exit 1
+          fi
+          if [ -z "${TG_STATE_KEY:-}" ]; then
+            echo "::error::TG_STATE_KEY is not set; the state branch must be sealed."
+            exit 1
+          fi
+          echo "run=yes" >> "$GITHUB_OUTPUT"
+      - name: Run chatgpt
+        if: steps.ready.outputs.run == 'yes'
+        env:
+          # One room: the owner's own chat, answered by this agent and nobody else.
+          TG_ROOMS: '[{"chat_id": ${{ vars.TG_OWNER_ID }}, "agent": "chatgpt"}]'
+        run: sh scripts/telegram_room_run.sh
+  opencode:
+    concurrency:
+      group: telegram-agent-opencode
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    env:
+      STATE_BRANCH: agent-state-opencode
+      STATE_REPO: ${{ vars.TG_STATE_REPO }}
+      STATE_TOKEN: ${{ secrets.TG_STATE_TOKEN }}
+      TG_STATE_KEY: ${{ secrets.TG_STATE_KEY }}
+      SESSION_SECONDS: ${{ github.event.inputs.session_seconds || '300' }}
+      CHECKPOINT_EVERY: "300"
+      CHECKPOINT_CMD: "sh scripts/telegram_room_checkpoint.sh"
+      # Direct messages only: the owner's own chat, and nobody else.
+      TG_ALLOWED_CHATS: ${{ vars.TG_OWNER_ID }}
+      TG_ALLOWED_USERS: ${{ vars.TG_OWNER_ID }}
+      TG_LEADER: "0"
+      TG_DEFAULT_AGENT: opencode
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_OPENCODE }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      EXTRA_PROVIDERS: cloudflare,openrouter
+      CLOUDFLARE_BASE_URL: https://ai-gateway.ada4122007.workers.dev/v1
+      CLOUDFLARE_API_KEY: ${{ secrets.CLOUDFLARE_AI_TOKEN }}
+      CLOUDFLARE_MODELS: "@cf/openai/gpt-oss-120b,@cf/zai-org/glm-4.7-flash"
+      OPENROUTER_MODELS: "meta/muse-ember-1.1:free,nvidia/nemotron-3.5-super-vl:free"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Is opencode connected yet?
+        id: ready
+        run: |
+          set -eu
+          if [ -z "${TELEGRAM_BOT_TOKEN:-}" ]; then
+            echo "::notice::opencode has no bot token yet (secret TELEGRAM_BOT_OPENCODE); nothing to poll."
+            echo "run=no" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "${TG_ALLOWED_CHATS:-}" ]; then
+            echo "::error::vars.TG_OWNER_ID is not set: it is the owner's Telegram user id."
+            exit 1
+          fi
+          if [ -z "${TG_STATE_KEY:-}" ]; then
+            echo "::error::TG_STATE_KEY is not set; the state branch must be sealed."
+            exit 1
+          fi
+          echo "run=yes" >> "$GITHUB_OUTPUT"
+      - name: Run opencode
+        if: steps.ready.outputs.run == 'yes'
+        env:
+          # One room: the owner's own chat, answered by this agent and nobody else.
+          TG_ROOMS: '[{"chat_id": ${{ vars.TG_OWNER_ID }}, "agent": "opencode"}]'
+        run: sh scripts/telegram_room_run.sh
+  manus:
+    concurrency:
+      group: telegram-agent-manus
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    env:
+      STATE_BRANCH: agent-state-manus
+      STATE_REPO: ${{ vars.TG_STATE_REPO }}
+      STATE_TOKEN: ${{ secrets.TG_STATE_TOKEN }}
+      TG_STATE_KEY: ${{ secrets.TG_STATE_KEY }}
+      SESSION_SECONDS: ${{ github.event.inputs.session_seconds || '300' }}
+      CHECKPOINT_EVERY: "300"
+      CHECKPOINT_CMD: "sh scripts/telegram_room_checkpoint.sh"
+      # Direct messages only: the owner's own chat, and nobody else.
+      TG_ALLOWED_CHATS: ${{ vars.TG_OWNER_ID }}
+      TG_ALLOWED_USERS: ${{ vars.TG_OWNER_ID }}
+      TG_LEADER: "0"
+      TG_DEFAULT_AGENT: manus
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_MANUS }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      EXTRA_PROVIDERS: cloudflare,openrouter
+      CLOUDFLARE_BASE_URL: https://ai-gateway.ada4122007.workers.dev/v1
+      CLOUDFLARE_API_KEY: ${{ secrets.CLOUDFLARE_AI_TOKEN }}
+      CLOUDFLARE_MODELS: "@cf/openai/gpt-oss-120b,@cf/zai-org/glm-4.7-flash"
+      OPENROUTER_MODELS: "meta/muse-ember-1.1:free,nvidia/nemotron-3.5-super-vl:free"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Is manus connected yet?
+        id: ready
+        run: |
+          set -eu
+          if [ -z "${TELEGRAM_BOT_TOKEN:-}" ]; then
+            echo "::notice::manus has no bot token yet (secret TELEGRAM_BOT_MANUS); nothing to poll."
+            echo "run=no" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "${TG_ALLOWED_CHATS:-}" ]; then
+            echo "::error::vars.TG_OWNER_ID is not set: it is the owner's Telegram user id."
+            exit 1
+          fi
+          if [ -z "${TG_STATE_KEY:-}" ]; then
+            echo "::error::TG_STATE_KEY is not set; the state branch must be sealed."
+            exit 1
+          fi
+          echo "run=yes" >> "$GITHUB_OUTPUT"
+      - name: Run manus
+        if: steps.ready.outputs.run == 'yes'
+        env:
+          # One room: the owner's own chat, answered by this agent and nobody else.
+          TG_ROOMS: '[{"chat_id": ${{ vars.TG_OWNER_ID }}, "agent": "manus"}]'
         run: sh scripts/telegram_room_run.sh
