@@ -93,7 +93,7 @@ jobs:
           client = build_client({"model": "auto", "mock_reply": None, "mock_delay": 0.0}, os.environ)
           print("client:", type(client).__name__)
           try:
-              out = client.generate("لخص في سطرين بالعربي أهمية شرب الماء في الصيف", timeout=90)
+              out = client.generate('Reply with ONE JSON object and nothing else: {"action": "reply", "reply": "<تحية قصيرة بالعربي>"}', timeout=90)
               print("answer length:", len(out or ""))
               print("answer head:", (out or "")[:120])
           except Exception as e:
