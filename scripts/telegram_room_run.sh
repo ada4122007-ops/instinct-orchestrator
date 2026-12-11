@@ -22,6 +22,11 @@ CHECKPOINT_EVERY=${CHECKPOINT_EVERY:-300}      # a state checkpoint every 5 minu
 CHECKPOINT_CMD=${CHECKPOINT_CMD:-}             # scripts/telegram_room_checkpoint.sh
 SERVICE_CONFIG=${SERVICE_CONFIG:-}
 ROSTER=${ROSTER:-agents/team.json}
+# One JSON line per provider attempt, kept next to the state: which model answered,
+# how long it took, and how the ones that did not answer ended. Also on stderr, so it
+# shows up in the job log without opening the state.
+MODEL_USAGE_LOG=${MODEL_USAGE_LOG:-$STATE_DIR/model_usage.jsonl}
+export MODEL_USAGE_LOG
 TG_ALLOWED_CHATS=${TG_ALLOWED_CHATS:?set TG_ALLOWED_CHATS to the room id(s), comma separated}
 TG_ALLOWED_USERS=${TG_ALLOWED_USERS:-}
 TG_TOKEN_ENV=${TG_TOKEN_ENV:-TELEGRAM_ROOM_BOT_TOKEN}

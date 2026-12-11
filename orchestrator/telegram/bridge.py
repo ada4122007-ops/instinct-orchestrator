@@ -745,7 +745,11 @@ class Bridge(object):
                 self.state.pending.pop(task_id, None)
                 done += 1
                 self.state.counters["answered"] += 1
-                self.log("answered", task_id=task_id, status=doc.get("status"))
+                # The room gets a plain sentence; the exact failure stays here, in the
+                # log, where a quota wall or a crash can still be read.
+                self.log("answered", task_id=task_id, status=doc.get("status"),
+                         failure_kind=doc.get("failure_kind"),
+                         error=(doc.get("error") or "")[:300] or None)
                 continue
             age = now - float(entry.get("created") or now)
             if age > self.task_timeout:

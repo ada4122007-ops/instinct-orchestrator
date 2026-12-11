@@ -396,3 +396,25 @@ class HandoffTests(unittest.TestCase):
         self.api.push("تمام، خلصت", chat_id=GROUP, from_bot=True, reply_to_bot=True)
         self.bridge.poll_once()
         self.assertEqual(self.queue.tasks, {})
+
+
+class FailureMessageTests(unittest.TestCase):
+    """The room is told a plain sentence, never the provider's own English error."""
+
+    def test_a_quota_wall_reads_as_busy_not_as_an_http_code(self):
+        from orchestrator.telegram import render
+        text = render.render_result("Gemini", "t1", {
+            "status": "failed", "failure_kind": "quota",
+            "error": "Gemini API error (HTTP 429, quota): Sorry, too many attempts. "
+                     "Please try again in 58231 seconds."})
+        self.assertIn("مشغول", text)
+        self.assertNotIn("attempts", text)
+        self.assertNotIn("429", text)
+
+    def test_an_unknown_kind_still_says_something_useful(self):
+        from orchestrator.telegram import render
+        text = render.render_result("Gemini", "t1", {"status": "failed",
+                                                     "failure_kind": "weird",
+                                                     "error": "boom"})
+        self.assertIn(render.FAILURE_DEFAULT, text)
+        self.assertNotIn("boom", text)

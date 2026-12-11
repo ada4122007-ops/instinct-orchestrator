@@ -51,6 +51,32 @@ def verification_note(doc):
     return "⚠️ حالة التحقق غير واضحة (%s)" % name
 
 
+# What the room is told when a task failed. One sentence per kind, in the owner's own
+# language, saying what happened and what happens next.
+FAILURE_LINES = {
+    "quota": "الموديل مشغول دلوقتي والحصة خلصت، فهجرب تاني بعد شوية.",
+    "retryable": "حصلت مشكلة مؤقتة وأنا بنفذ، فهجرب تاني بعد شوية.",
+    "timeout": "الموديل اتأخر في الرد، فهجرب تاني بعد شوية.",
+    "worker_crash": "الوكيل وقع وهو بينفذ، فهجرب تاني.",
+    "worker_unavailable": "مفيش وكيل متاح ينفذ دلوقتي.",
+    "heartbeat_lost": "الوكيل ساب المهمة في نصها، فهجرب تاني.",
+    "lease_expired": "المهمة قعدت من غير وكيل وقت طويل، فهجرب تاني.",
+    "malformed_output": "الرد رجع مش مفهوم، فهجرب تاني.",
+    "verification_failed": "الرد محتاج مراجعة قبل ما أبعته على إنه خلص.",
+    "verification_terminal": "الرد مرجّعش صح، ومش هبعته على إنه خلص.",
+    "invalid_input": "الطلب مش واضح كفاية عشان ينفذ زي ما هو.",
+    "cancelled": "المهمة اتلغت.",
+    "retry_exhausted": "جربت أكتر من مرة ومنفعش، فهجرب تاني بعد شوية.",
+    "internal_error": "حصلت مشكلة جوايا وأنا بنفذ، فهجرب تاني.",
+}
+FAILURE_DEFAULT = "المهمة فشلت، فهجرب تاني بعد شوية."
+
+
+def failure_line(kind):
+    """One plain sentence for a failure kind, in Arabic, never a raw error."""
+    return FAILURE_LINES.get(str(kind or "").lower(), FAILURE_DEFAULT)
+
+
 def render_result(agent, task_id, doc):
     """A finished task, as the room sees it."""
     doc = doc or {}
@@ -66,8 +92,10 @@ def render_result(agent, task_id, doc):
         return "%s\n%s\n\n%s" % (head, verification_note(doc), body)
     if status == "failed":
         kind = doc.get("failure_kind") or "unknown"
-        err = _short(doc.get("error") or "من غير رسالة", 800)
-        return "%s\n❌ فشلت (%s)\n%s" % (head, kind, err)
+        # The room gets a plain sentence, never the provider's own English error: a
+        # quota wall reads as "busy, I'll try again", not as an HTTP code. The exact
+        # error stays in the log and in the task result for whoever needs it.
+        return "%s\n❌ %s" % (head, failure_line(kind))
     return "%s\n⚠️ حالة غير معروفة: %s" % (head, status)
 
 

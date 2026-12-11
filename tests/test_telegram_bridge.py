@@ -86,14 +86,20 @@ class DispatchTests(Base):
 
     def test_a_failure_is_reported_as_a_failure_not_an_answer(self):
         self.make()
+        events = []
+        self.bridge._logger = lambda event, fields: events.append((event, fields))
         self.say("@gemini ٧×٨")
         task_id, _ = self.queue.last_task()
         self.queue.fail(task_id, kind="permanent", error="the worker gave up")
         self.bridge.poll_once()
         text = self.api.last()["text"]
         self.assertIn("فشلت", text)
-        self.assertIn("permanent", text)
-        self.assertIn("the worker gave up", text)
+        # the room gets a plain sentence; the raw error goes to the log, not the chat
+        self.assertNotIn("the worker gave up", text)
+        self.assertNotIn("permanent", text)
+        answered = [f for e, f in events if e == "answered"]
+        self.assertEqual(answered[-1]["error"], "the worker gave up")
+        self.assertEqual(answered[-1]["failure_kind"], "permanent")
 
     def test_a_refused_task_reports_the_services_reason(self):
         self.make()

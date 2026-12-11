@@ -523,3 +523,44 @@ class TestCooldown(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class UsageLogTests(unittest.TestCase):
+    """Every provider attempt leaves one line behind: which model, how long, and how
+    it ended. That line is how usage gets shared out later."""
+
+    def setUp(self):
+        import tempfile
+        self.dir = tempfile.mkdtemp()
+        self.path = os.path.join(self.dir, "usage.jsonl")
+
+    def read(self):
+        if not os.path.exists(self.path):
+            return []
+        with open(self.path, encoding="utf-8") as f:
+            return [json.loads(line) for line in f if line.strip()]
+
+    def test_a_failed_then_answered_call_logs_both_attempts(self):
+        os.environ["MODEL_USAGE_LOG"] = self.path
+        try:
+            c, _op = chain(["a", "b"], {"a": [503], "b": [OK]})
+            c.generate("p", timeout=30)
+        finally:
+            os.environ.pop("MODEL_USAGE_LOG", None)
+        rows = self.read()
+        self.assertEqual([r["event"] for r in rows], ["model_fail", "model_ok"])
+        self.assertEqual(rows[0]["model"], "a")
+        self.assertEqual(rows[0]["status"], 503)
+        self.assertEqual(rows[1]["model"], "b")
+
+    def test_a_chain_that_ran_out_of_quota_says_quota(self):
+        os.environ["MODEL_USAGE_LOG"] = self.path
+        try:
+            c, _op = chain(["a", "b"], {"a": [429], "b": [429]})
+            with self.assertRaises(ModelAPIError) as caught:
+                c.generate("p", timeout=30)
+        finally:
+            os.environ.pop("MODEL_USAGE_LOG", None)
+        self.assertEqual(getattr(caught.exception, "kind", None), "quota")
+        self.assertEqual(self.read()[-1]["event"], "model_exhausted")
+        self.assertEqual(self.read()[-1]["kind"], "quota")

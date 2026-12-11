@@ -29,6 +29,7 @@ import json
 import os
 import random
 import socket
+import sys
 import threading
 import time
 import urllib.error
@@ -52,6 +53,33 @@ DEFAULT_BACKOFF_BASE_S = 0.5      # first computed wait; doubles per retry of th
 DEFAULT_BACKOFF_MAX_S = 8.0       # ceiling for a computed wait (a provider's own window is not clipped)
 DEFAULT_QUOTA_COOLDOWN_S = 60.0   # a 429 with no window: keep this provider out of the chain this long
 DEFAULT_RETRY_AFTER_MAX_S = 120.0 # longest window this router will wait for; longer is skipped, never shortened
+
+
+USAGE_LOG_ENV = "MODEL_USAGE_LOG"
+
+
+def _usage(event, **fields):
+    """One line per provider attempt, so usage can be seen and shared out later.
+
+    It goes to stderr (which is the job log) and, when MODEL_USAGE_LOG names a file,
+    to that file as JSON lines. It never carries a prompt or a key.
+    """
+    doc = {"event": event}
+    doc.update({k: v for k, v in fields.items() if v is not None})
+    line = "model_usage " + json.dumps(doc, ensure_ascii=False, sort_keys=True)
+    try:
+        sys.stderr.write(line + "\n")
+        sys.stderr.flush()
+    except Exception:  # noqa: BLE001 - logging must never fail a call
+        pass
+    path = os.environ.get(USAGE_LOG_ENV)
+    if not path:
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(doc, ensure_ascii=False, sort_keys=True) + "\n")
+    except OSError:
+        pass
 
 
 class ModelError(Exception):
@@ -911,10 +939,16 @@ class FallbackChain(ModelClient):
                     # leave time for the rest of the chain: every entry but the last gets half
                     budget = remaining if i == n - 1 else max(0.1, remaining * 0.5)
                 attempts += 1
+                began = policy.now()
                 try:
                     text = self._client(e).generate(prompt, timeout=budget)
                 except ModelError as err:
                     errors.append((label, err))
+                    _usage("model_fail", provider=e["provider"], model=e["model"],
+                           status=getattr(err, "status", None),
+                           kind=getattr(err, "kind", None),
+                           ms=int((policy.now() - began) * 1000),
+                           attempt=attempts)
                     if getattr(err, "status", None) == 404:
                         self._dead.add(self._id(e))
                     delay = self._retry_delay(e, err, retries)
@@ -934,6 +968,8 @@ class FallbackChain(ModelClient):
                     break
                 self._tl.info = {"model": e["model"], "provider": e["provider"], "skipped": skipped,
                                  "attempts": attempts, "retries": retries, "waited_s": round(waited, 3)}
+                _usage("model_ok", provider=e["provider"], model=e["model"],
+                       ms=int((policy.now() - began) * 1000), attempt=attempts)
                 return text
         self._tl.info = {"model": None, "provider": None, "skipped": skipped, "attempts": attempts}
         all404 = bool(errors) and all(getattr(err, "status", None) == 404 for _, err in errors)
@@ -943,7 +979,9 @@ class FallbackChain(ModelClient):
             # it must not read as a generic provider failure. The message names each one.
             raise ModelAuthError(
                 "every provider rejected its credentials (%d): %s" % (len(errors), detail))
-        kind = "permanent" if all404 else "retryable"
+        quota_only = bool(errors) and all(getattr(err, "kind", None) == "quota" for _, err in errors)
+        kind = "quota" if quota_only else ("permanent" if all404 else "retryable")
+        _usage("model_exhausted", attempts=attempts, kind=kind, entries=len(self.entries))
         raise ModelAPIError("all %d model(s) failed: %s" % (len(errors), detail), kind=kind)
 
 
