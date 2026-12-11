@@ -43,6 +43,8 @@ class TeamFileTests(unittest.TestCase):
         self.assertTrue(team.get("opencode").served)
         self.assertTrue(team.get("gemini").enabled)
         self.assertTrue(team.get("gemini").served)
+        # ChatGPT has a bot of its own but no worker behind it yet: it must say so.
+        self.assertFalse(team.get("chatgpt").served)
 
     def test_the_soul_is_read_from_disk(self):
         team = roster_mod.load(tg_support.TEAM)

@@ -36,7 +36,8 @@
         "شات",
         "gpt"
       ],
-      "max_attempts": 1
+      "max_attempts": 1,
+      "served": false
     },
     {
       "handle": "perplexity",
