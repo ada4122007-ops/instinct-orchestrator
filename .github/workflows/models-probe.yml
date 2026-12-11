@@ -99,3 +99,35 @@ jobs:
           except Exception as e:
               print("generate failed:", type(e).__name__, str(e)[:200])
           PY2
+
+  gemini-models:
+    # Which Gemini models does this key actually answer on? Status only, one short call
+    # each, so the room can be pointed at the strongest free one with evidence.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - name: Ask each candidate model one short question
+        env:
+          KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          python3 - <<'PY2'
+          import json, os, urllib.request, urllib.error
+          key = os.environ.get("KEY") or ""
+          models = ["gemini-3.1-flash-lite", "gemini-3.5-flash", "gemini-3.5-pro",
+                    "gemini-3.1-pro", "gemini-3-flash", "gemini-3.1-flash"]
+          for m in models:
+              url = ("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s" % (m, key))
+              body = json.dumps({"contents": [{"parts": [{"text": "say ok"}]}],
+                                 "generationConfig": {"maxOutputTokens": 20}}).encode()
+              req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+              try:
+                  with urllib.request.urlopen(req, timeout=45) as r:
+                      doc = json.loads(r.read().decode())
+                  text = "".join(p.get("text", "") for p in
+                                 (doc.get("candidates") or [{}])[0].get("content", {}).get("parts", []))
+                  print(m, "->", r.status, "len", len(text))
+              except urllib.error.HTTPError as e:
+                  print(m, "->", e.code, e.read().decode("utf-8", "replace")[:100].replace("\n", " "))
+              except Exception as e:
+                  print(m, "->", type(e).__name__, str(e)[:80])
+          PY2
