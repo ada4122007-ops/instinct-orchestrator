@@ -55,8 +55,10 @@ jobs:
       CHECKPOINT_CMD: "sh scripts/telegram_room_checkpoint.sh"
       TG_ALLOWED_CHATS: ${{ vars.TG_ALLOWED_CHATS }}
       TG_ALLOWED_USERS: ${{ vars.TG_ALLOWED_USERS }}
-      TG_TOKEN_ENV: TELEGRAM_ROOM_BOT_TOKEN
-      TELEGRAM_ROOM_BOT_TOKEN: ${{ secrets.TELEGRAM_ROOM_BOT_TOKEN }}
+      # The new bot (2026-12-11). The old token's secret stays in place for rollback
+      # but nothing reads it any more.
+      TG_TOKEN_ENV: TELEGRAM_ROOM_BOT_TOKEN_V2
+      TELEGRAM_ROOM_BOT_TOKEN_V2: ${{ secrets.TELEGRAM_ROOM_BOT_TOKEN_V2 }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
       OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
