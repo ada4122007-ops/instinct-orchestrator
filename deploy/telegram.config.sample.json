@@ -1,0 +1,37 @@
+{
+  "base_dir": "/srv/orchestrator/data",
+  "queue": "inbox",
+  "token_file": "/srv/orchestrator/secrets/telegram.token",
+  "allowed_chats": [
+    -1005706228906
+  ],
+  "allowed_users": [],
+  "addressed_only": true,
+  "roster": "/srv/orchestrator/app/agents/team.json",
+  "state_file": "/srv/orchestrator/data/telegram-state.json",
+  "poll_timeout": 25,
+  "max_pending": 20,
+  "task_timeout": 3600,
+  "stall_notice": 120,
+  "send_interval": 1.0,
+  "default_agent": "gemini",
+  "leader": {
+    "enabled": true,
+    "timeout": 30
+  },
+  "redact_env": [
+    "TELEGRAM_BOT_TOKEN",
+    "GEMINI_API_KEY"
+  ],
+  "log_file": "/srv/orchestrator/data/telegram.log",
+  "room_note": "",
+  "token_guard": {
+    "enabled": true,
+    "reserved_env": [
+      "TELEGRAM_BOT_TOKEN",
+      "TELEGRAM_BRIDGE_TOKEN"
+    ],
+    "reserved_files": [],
+    "lock_dir": "/srv/orchestrator/data"
+  }
+}

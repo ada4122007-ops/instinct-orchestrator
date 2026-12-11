@@ -205,3 +205,86 @@ time, not work. There is no always-on daemon: a task waits for the next run (imm
 push, otherwise within the hour). For work that must start within seconds, `deploy/install.sh`
 on a machine that stays on is the shape to use.
 
+
+### The state branch is sealed
+
+`orchestrator-state-sealed` lives in a public repository, so what lands on it is
+ciphertext: `state.tar.gz.enc` (AES-256-CBC, PBKDF2) plus `state.tar.gz.enc.hmac`, sealed
+and opened by `scripts/telegram_state_crypto.sh`. The key is the `ORCH_STATE_KEY` secret, a
+separate one from the room's `TG_STATE_KEY`: one key for the service's state, one for the
+room's. Both are set on the repository, and a copy of each is in the owner's vault.
+
+- **No key, no run.** The job stops before it touches state if `ORCH_STATE_KEY` is missing
+  or shorter than 32 characters. Without the key the state on the branch cannot be read
+  back, by anyone, so it is also the one thing worth keeping somewhere safe.
+- **Plaintext on the branch is refused, not read.** A run that finds the branch without a
+  sealed snapshot fails with an error instead of restoring or overwriting a plaintext tree.
+- **Results leave the runner sealed too.** Artifacts of a public repository are readable by
+  anyone who can read the repository, so `data/results` is sealed into `results.tar.gz.enc`
+  before upload. `service.log` is still uploaded as text; the run checks it for every key
+  first.
+
+**The branch is new and starts empty.** The first run of this workflow creates it with a
+sealed snapshot of an empty state and fills it from there. The older `orchestrator-state`
+branch, which held `data/db/state.db` and the results in the clear, is not read and not
+written by this workflow; its only content was three arithmetic smoke tasks, so nothing is
+lost by leaving it behind. Deleting that branch is a one-line change on the repository and
+is the owner's call.
+
+`scripts/orch_state_migrate.sh` is kept as a tool, not as a step: if a branch with real
+state ever turns up in plaintext, it seals the branch, opens the sealed copy into a second
+directory, compares it file by file with the original, and only then force-pushes a commit
+whose tree holds the two sealed files. Any difference stops it before the push. `DRY_RUN=1`
+does everything except the push. Tested end to end on a copy of the old branch (8 files,
+231 KB, sealed to 26 KB, opened back byte-identical); it has never been run against a real
+branch.
+
+One limit worth stating plainly: a force-push or a deleted branch leaves the old commit
+reachable by its SHA until GitHub garbage-collects it. Removing it entirely means rewriting
+history or starting from a new branch name, which is what the sealed branch does for
+everything from here on.
+
+## 11. The Telegram room
+
+The room is a second process beside the service, not part of it: the service owns the
+queue, the room owns the conversation. Full detail in `docs/telegram-front.md`.
+
+    # 1. the bot token, in a file only its owner can read
+    install -m 600 /dev/null /srv/orchestrator/secrets/telegram.token
+    printf '%s\n' '<token from @BotFather>' > /srv/orchestrator/secrets/telegram.token
+
+    # 2. the front's config: the room id, the owner's user id, the roster
+    cp deploy/telegram.config.sample.json /srv/orchestrator/telegram.json
+    $EDITOR /srv/orchestrator/telegram.json      # allowed_chats, allowed_users
+
+    # 3. prove the token without sending anything, then read the roster
+    cd /srv/orchestrator/app
+    python3 -m orchestrator.telegram --config /srv/orchestrator/telegram.json --check
+    python3 -m orchestrator.telegram --config /srv/orchestrator/telegram.json --agents
+
+    # 4. how one message would route, before it can move a task
+    python3 -m orchestrator.telegram --config /srv/orchestrator/telegram.json \
+        --route "@gemini لخص المحاضرة"
+
+    # 5. run it (deploy/telegram.service is the systemd unit)
+    python3 -m orchestrator.telegram --config /srv/orchestrator/telegram.json
+
+Three things must be true before it is useful: the service is running (`status --check`),
+`allowed_chats` names the room, and the bot has privacy mode off in @BotFather if it is
+expected to see `@mentions` in a group. A room id or a user id the config does not allow
+is ignored, silently and by design.
+
+**The room needs its own bot.** One token has one poller: a second `getUpdates` loop takes
+updates from the first, and the loser loses messages without any error. So do not point the
+room at the group bridge's token. The front refuses to start if the token matches a
+variable or file named in `token_guard.reserved_env` / `reserved_files`, or if another
+front on the host holds its lock (exit `3`); a token Telegram rejects exits `4`, a bad
+config `2`.
+
+**No always-on host?** `scripts/telegram_room_run.sh` runs a window instead of a daemon, and
+`.github/workflows/telegram-room.yml` schedules it (cron `5,35 * * * *`, 25 minutes each),
+with the queue database, the results and the front's state kept on the `telegram-state`
+branch, sealed (`scripts/telegram_state_crypto.sh`, key in `TG_STATE_KEY`) because the
+branch is public. Inside a window the room answers in seconds; between windows messages wait on
+Telegram's side and are taken, in order, by the next run. The limits are listed in
+`docs/telegram-front.md`.

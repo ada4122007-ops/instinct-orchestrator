@@ -1,0 +1,43 @@
+Telegram room - test run, 2026-12-11 04:26 UTC
+python3 -m unittest tests.test_telegram_* (module per process)
+
+protocol   Ran 35 tests in 0.004s OK
+roster     Ran 16 tests in 0.003s OK
+api        Ran 23 tests in 0.002s OK
+queue      Ran 16 tests in 0.005s OK
+leader     Ran 21 tests in 0.001s OK
+bridge     Ran 45 tests in 0.038s OK
+config     Ran 16 tests in 0.005s OK
+guard      Ran 17 tests in 0.009s OK
+workflow   Ran 12 tests in 0.001s OK
+
+total: 201 tests, all OK
+
+--- later the same day: the service's own state branch ---
+
+test_orch_state_migration   Ran 18 tests in 2.489s OK
+test_p6_actions_run         Ran 15 tests in 4.600s OK   (one assertion moved to the sealed restore)
+test_telegram_* (9 modules) Ran 201 tests in 0.062s OK
+
+total after this change: 219 tests in the room's own modules, all OK.
+
+The migration test builds a throwaway bare repository, seeds it with a plaintext state
+branch, and then checks the real script: no key -> exit 2, short key -> exit 2, dry run
+changes nothing, the real run leaves only state.tar.gz.enc + .hmac, the snapshot opens
+back to identical bytes, a wrong key fails its MAC, and a second run is a no-op.
+
+Checked against a copy of the real orchestrator-state branch (8 files, 231 KB,
+data/db/state.db with 3 tasks): sealed 26,208 bytes, opened back byte-identical, the
+sqlite database still answers (3 tasks), plaintext gone from the tip. Nothing was pushed.
+
+--- decision: a fresh branch, no migration ---
+
+test_orch_state_migration   19 tests OK   (one added: the workflow points at orchestrator-state-sealed)
+test_p6_actions_run         15 tests OK
+test_telegram_workflow      12 tests OK
+
+--- the bot's identity comes from the token ---
+
+app/config: build() now reads getMe once and uses that username; a reserved name that is
+the config's own token source is dropped instead of refused.
+test_telegram_* (9 modules)  206 tests OK

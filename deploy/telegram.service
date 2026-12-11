@@ -1,0 +1,20 @@
+[Unit]
+Description=instinct-orchestrator telegram room
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/srv/orchestrator/app
+EnvironmentFile=/srv/orchestrator/orchestrator.env
+ExecStart=/usr/bin/python3 -m orchestrator.telegram --config /srv/orchestrator/telegram.json
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=/srv/orchestrator/data
+
+[Install]
+WantedBy=multi-user.target

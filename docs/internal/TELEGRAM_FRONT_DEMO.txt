@@ -1,0 +1,28 @@
+
+== 1. a message in the group, addressed to @gemini ==
+room: 📥 Gemini · tg_1005706228906_1001_gemini | ٧ × ٨ كام؟ | هبعتلك الرد أول ما يخلص.
+inbox file written: tg_1005706228906_1001_gemini.json
+prompt starts: '# Gemini — explanation and writing\n\n## Who you are\nThe gener'
+
+== 2. the real service runs it and writes a verdict ==
+result: status=completed attempts=1 verification={'evidence': {'duration': 0.0001}, 'passed': True, 'reasons': ['schema satisfied'], 'verifier': 'schema'}
+
+== 3. the answer comes back to the message that asked ==
+room: 🤖 Gemini · tg_1005706228906_1001_gemini · محاولة 1 | ✅ اتحقق (schema) |  | ٥٦ - ٧×٨ = ٥٦
+pending now: empty
+
+== 4. an unaddressed message in the group is not work ==
+messages sent for it: 0 (expected 0)
+
+== 5. the room knows its team ==
+@leader القائد - يستقبل أي رسالة من غير @ ويقرر: يرد، ولا يوزّع المهمة على وكيل
+@gemini Gemini - شرح وتحليل وكتابة: مذاكرة، تلخيص، إجابات، محتوى عربي وإنجليزي
+@chatgpt ChatGPT - مهام كتابة طويلة وتخطيط، عن طريق جلسة المتصفح بتاعته
+@research الباحث - بحث بمصادر: يجيب الروابط والاقتباس، ومش بيخمّن
+@manus Manus - تنفيذ مهام طويلة على الويب (لسه مش متوصل)  (مش متوصل)
+@opencode opencode - شغل كود على المستودعات (لسه مش متوصل)  (مش متوصل)
+
+== 6. a second delivery of the same update is not a second task ==
+tasks on disk: 0 waiting + 1 accepted (expected 0 + 1)
+
+service stopped: True

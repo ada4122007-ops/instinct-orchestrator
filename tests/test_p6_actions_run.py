@@ -196,7 +196,9 @@ class TestDeployedWorkflow(Base):
 
     def test_state_is_restored_and_saved_on_the_state_branch(self):
         self.assertIn("refs/heads/$STATE_BRANCH", self.text)
-        self.assertIn("git archive", self.text)
+        # The branch is public, so the snapshot is sealed: restoring opens it with the
+        # key instead of unpacking a plaintext tree (see test_orch_state_migration.py).
+        self.assertIn('telegram_state_crypto.sh open "$SEALED/state.tar.gz.enc"', self.text)
         self.assertIn("git push --force origin", self.text)
         self.assertIn("if: always()", self.text)          # state is saved even when the run failed
         self.assertIn("orchestrator.actions_run checkpoint", self.text)
