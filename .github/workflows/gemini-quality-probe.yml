@@ -53,8 +53,9 @@ jobs:
                   return "%s: %s" % (type(e).__name__, e)
 
           for label, model, soul in (
-                  ("BEFORE  gemini-3.1-flash-lite + old soul", "gemini-3.1-flash-lite", old_soul),
-                  ("AFTER   gemini-3.5-flash + new soul", "gemini-3.5-flash", new_soul)):
+                  ("1 OLD MODEL  gemini-3.1-flash-lite + old soul", "gemini-3.1-flash-lite", old_soul),
+                  ("2 OLD SOUL   gemini-3.5-flash + old soul", "gemini-3.5-flash", old_soul),
+                  ("3 AFTER      gemini-3.5-flash + new soul", "gemini-3.5-flash", new_soul)):
               print("=====", label)
               print(ask(model, soul))
               print()
