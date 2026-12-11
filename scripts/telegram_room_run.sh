@@ -67,6 +67,10 @@ print("wrote", os.path.join(state, "telegram.json"))
 PY
 fi
 
+# Who is this bot: one read-only getMe. It prints the username and id only, never the
+# token, and it is the first thing to look at when a room refuses to answer.
+python3 -m orchestrator.telegram --config "$FRONT_CONFIG" --check 2>&1 | head -3 || true
+
 # The service's config: one worker, the same data directory, draining on request.
 if [ -z "$SERVICE_CONFIG" ]; then
   SERVICE_CONFIG="$STATE_DIR/service.json"
