@@ -219,14 +219,30 @@ jobs:
           sh scripts/telegram_state_crypto.sh seal "$STATE_DIR/data/results" \
             "$RUNNER_TEMP/results.tar.gz.enc"
 
+      - name: Seal the logs for the artifact
+        if: always()
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/logs"
+          cp "$STATE_DIR/room.log" "$RUNNER_TEMP/logs/" 2>/dev/null || true
+          cp "$STATE_DIR/telegram.log" "$RUNNER_TEMP/logs/" 2>/dev/null || true
+          if [ -z "$(ls -A "$RUNNER_TEMP/logs" 2>/dev/null)" ]; then
+            echo "::notice::no logs to seal"
+            exit 0
+          fi
+          # The front's log carries the room's own words, and an artifact of a public
+          # repository is readable by anyone who can read the repository: seal it.
+          sh scripts/telegram_state_crypto.sh seal "$RUNNER_TEMP/logs" \
+            "$RUNNER_TEMP/logs.tar.gz.enc"
+
       - name: Keep the log
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: telegram-room-${{ github.run_id }}
           path: |
-            ${{ runner.temp }}/telegram-state/room.log
-            ${{ runner.temp }}/telegram-state/telegram.log
+            ${{ runner.temp }}/logs.tar.gz.enc
+            ${{ runner.temp }}/logs.tar.gz.enc.hmac
             ${{ runner.temp }}/results.tar.gz.enc
             ${{ runner.temp }}/results.tar.gz.enc.hmac
           if-no-files-found: warn

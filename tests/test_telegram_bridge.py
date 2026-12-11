@@ -409,3 +409,23 @@ class LifecycleTests(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+class SentLogTests(unittest.TestCase):
+    """Every message the room sends is in its own log, with the id Telegram gave it."""
+
+    def test_a_reply_is_logged_with_its_message_id_and_text(self):
+        import tempfile, shutil, json, os, sys
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import tg_support
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        bridge, api, queue, clock = tg_support.bridge_fixture(tmp)
+        rows = []
+        bridge._logger = lambda event, fields: rows.append(dict(fields, event=event))
+        bridge._say(-1005706228906, "السلام عليكم ورحمة الله", reply_to=93)
+        sent = [r for r in rows if r.get("event") == "sent"]
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]["reply_to"], 93)
+        self.assertEqual(sent[0]["text"], "السلام عليكم ورحمة الله")
+        self.assertIsNotNone(sent[0]["message_id"])
+        self.assertEqual(sent[0]["message_id"], api.sent[-1]["message_id"])

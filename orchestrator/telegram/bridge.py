@@ -161,7 +161,15 @@ class Bridge(object):
             self._sleep(wait)
         self._last_send[chat_id] = self.clock()
         try:
-            self.api.send_message(chat_id, text, reply_to_message_id=reply_to)
+            sent = self.api.send_message(chat_id, text, reply_to_message_id=reply_to)
+            # The id of the message that went out, and what it said. This is the room's
+            # own words, so it belongs in the front's log inside the sealed state - the
+            # only way to answer "what did it actually say" after the fact.
+            message_id = None
+            if isinstance(sent, list) and sent and isinstance(sent[0], dict):
+                message_id = sent[0].get("message_id")
+            self.log("sent", chat_id=chat_id, reply_to=reply_to,
+                     message_id=message_id, text=text)
             return True
         except Exception as e:  # noqa: BLE001 - a send failure is recorded, not raised
             self.log("send_failed", chat_id=chat_id, error=self._scrub(e)[:300])
