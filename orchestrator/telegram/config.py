@@ -93,6 +93,22 @@ def _rooms(value):
     return out
 
 
+def _agent_bots(value):
+    """handle -> that agent's own bot username, used to hand work over in a group."""
+    if not value:
+        return {}
+    if not isinstance(value, dict):
+        raise ConfigError("agent_bots must be an object of handle -> bot username")
+    out = {}
+    for handle, bot in value.items():
+        if not isinstance(bot, str):
+            raise ConfigError("agent_bots.%s must be a string" % handle)
+        name = bot.strip().lstrip("@")
+        if name:
+            out[str(handle).strip().lower()] = name
+    return out
+
+
 def _room_mode(value):
     """solo: every message in the room is this agent's task. group: only the ones
     addressed to this bot (a mention of its username, or a reply to it)."""
@@ -181,6 +197,7 @@ def load(path):
                                      allow_empty=False)
     cfg["allowed_users"] = _int_list(cfg.get("allowed_users"), "allowed_users")
     cfg["rooms"] = _rooms(cfg.get("rooms"))
+    cfg["agent_bots"] = _agent_bots(cfg.get("agent_bots"))
     cfg["context_messages"] = int(_number(cfg.get("context_messages"), "context_messages", 15))
     cfg["addressed_only"] = bool(cfg["addressed_only"])
     cfg["poll_timeout"] = int(_number(cfg.get("poll_timeout"), "poll_timeout", 25))

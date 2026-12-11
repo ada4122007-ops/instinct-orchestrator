@@ -223,3 +223,39 @@ class BuildTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AgentBotsTests(unittest.TestCase):
+    """A leader hands work over by mentioning a teammate's own bot, so the config
+    carries handle -> bot username, checked like every other key."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def load(self, **extra):
+        import json, os
+        from orchestrator.telegram import config as config_mod
+        doc = {"base_dir": self.dir, "roster": tg_support.TEAM, "allowed_chats": [5],
+               "token_env": "TELEGRAM_ROOM_BOT_TOKEN",
+               "state_file": os.path.join(self.dir, "state.json")}
+        doc.update(extra)
+        path = os.path.join(self.dir, "telegram.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(doc, f)
+        return config_mod.load(path)
+
+    def test_bot_usernames_are_read_without_the_at(self):
+        cfg = self.load(agent_bots={"Gemini": "@Geminiagent001_bot"})
+        self.assertEqual(cfg["agent_bots"], {"gemini": "Geminiagent001_bot"})
+
+    def test_a_bot_name_that_is_not_a_string_is_refused(self):
+        from orchestrator.telegram import config as config_mod
+        with self.assertRaises(config_mod.ConfigError):
+            self.load(agent_bots={"gemini": 5})
+
+    def test_no_agent_bots_is_fine(self):
+        self.assertEqual(self.load()["agent_bots"], {})
