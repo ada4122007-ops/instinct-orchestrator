@@ -2,9 +2,9 @@
 # One scheduled run of the Telegram room, for a host that is not always on.
 #
 #   STATE_DIR=/srv/orchestrator/data FRONT_CONFIG=/srv/orchestrator/telegram.json \
-#   BUDGET_SECONDS=1500 sh scripts/telegram_room_run.sh
+#   SESSION_SECONDS=1500 sh scripts/telegram_room_run.sh
 #
-# The shape of a run: the service starts, the front polls for BUDGET_SECONDS, the
+# The shape of a session: the service starts, the front polls for SESSION_SECONDS, the
 # service is asked to stop and drains, then the state is checkpointed. Whatever was
 # not finished stays in the state directory and is continued by the next run - the
 # front's pending list and the queue's own recovery are what make that true.

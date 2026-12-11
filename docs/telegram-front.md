@@ -63,43 +63,56 @@ it is never the token. Exit codes are distinct on purpose: `2` bad config, `3` t
 already in use, `4` token rejected by Telegram. The guard cannot see another machine, so
 the room's own bot is the real answer; the checks are what make a mistake loud on one host.
 
-## Running it for free: a scheduled window
+## Running it for free: a scheduled session
 
 There is no paid host and no card. The free path that is already proven in this project is
 GitHub Actions (`.github/workflows/orchestrator-scheduled.yml` runs the service that way),
 so the room uses the same shape: `scripts/telegram_room_run.sh` plus
 `.github/workflows/telegram-room.yml`.
 
-    cron "*/5 * * * *"       a 4m40s window every 5 minutes: the shortest interval GitHub accepts
+    cron "0 */6 * * *"       one session every six hours, polling for 5h30m of it
     who may talk             allowed_chats: the room and the owner's private chat (a private
                              chat id is the person's user id); allowed_users: the owner
     state                    branch telegram-state: data/ (db, inbox, results) and telegram-state.json
     overlap                  concurrency group telegram-room; a second run waits, and only the
                              newest waiting run is kept, so a tick with nowhere to go is dropped
-    checkpoint               only when the window answered something, plus every third window
+    checkpoint               every 5 minutes from inside the session, plus one at the end
 
-What a run does: restore state, start the service, poll for `BUDGET_SECONDS`, stop the
-service and let it drain, checkpoint the database, and push one state commit when there is
-something new in it (a window that answered nothing leaves the branch alone, which is what
-keeps 288 runs a day from becoming 288 commits). The offset lives in the state file, so a
+A short window on a tight cron was the first shape and it did not hold: GitHub delivers a
+scheduled tick minutes late - often more than the tick interval itself - so a two-minute
+window answers late, and a brand-new workflow's schedule may not fire at all. One long
+session removes the tick from the path of an answer: the front polls continuously for
+`SESSION_SECONDS` (5h30m), the job's timeout is ten minutes longer so the session always
+ends on its own clock, and a checkpoint script seals and force-pushes the state every five
+minutes while it runs. A killed job therefore loses minutes, not the session.
+
+What a session does: restore state, start the service, poll continuously, stop the service
+and let it drain, fold the write-ahead log, checkpoint the database, seal and push the
+state, and print the front's recent events. The offset lives in the state file, so a
 message is never answered twice.
 
 The limits, stated plainly:
 
-* **Inside a window the room answers in seconds.** Between windows it is quiet.
-* **Messages that arrive between windows are not lost.** Telegram holds undelivered
-  updates for 24 hours, and the offset is saved, so the next run takes them in order, once.
-* **A task that does not finish inside its window** stays in the state branch; the next
-  run's service continues it and the front posts the result then.
-* **Scheduled runs are best effort.** GitHub's minimum interval is 5 minutes and runs are
-  often delayed under load, so the window start can slip by several minutes.
+* **Inside a session the room answers in seconds.** Between sessions it is quiet.
+* **The gap between sessions is 30 minutes on paper.** A 5h30m session in a six-hour slot
+  leaves half an hour; a late tick adds its lateness to that, and a tick that never fires
+  leaves the room quiet until the next one or a manual dispatch.
+* **Messages that arrive between sessions are not lost.** Telegram holds undelivered
+  updates for 24 hours, and the offset is saved, so the next session takes them in order, once.
+* **A task that does not finish inside its session** stays in the state branch; the next
+  session's service continues it and the front posts the result then.
+* **A cancelled job is killed, not drained.** GitHub sends the cancellation and then takes
+  the process tree down; the periodic checkpoint is what keeps that cheap (at most five
+  minutes of state), and the artifact of that run is not uploaded.
+* **The job log is public.** The workflow runs in a public repository, so the room's words
+  never reach stdout: only `event`, `chat_id` and `message_id` are printed, which is enough
+  to confirm that a reply went out and which message it was.
 * **Free minutes are per repository visibility.** A public repository's standard runners
-  are free; a private one spends the account's monthly allowance, and this pattern costs
-  roughly 30 minutes of runner time per hour of coverage.
+  are free, so a five-hour job costs nothing and does not compete with the hourly service.
 * **Scheduled workflows are disabled after 60 days without repository activity.** A commit
   or a manual dispatch re-enables them; a room nobody uses goes quiet rather than failing.
-* **The state branch is a snapshot, force-pushed once per run**, the same convention as the
-  service's own scheduled deployment, so it does not grow a commit per window forever.
+* **The state branch is a snapshot, force-pushed once per checkpoint**, the same convention
+  as the service's own scheduled deployment, so it does not grow a commit per message.
 
 **The snapshot is sealed before it lands on a branch.** The workflow runs in this public
 repository, so a branch is free - and readable by anyone. The room's state holds the

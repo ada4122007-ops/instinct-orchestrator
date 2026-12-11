@@ -48,7 +48,6 @@ jobs:
       # The snapshot is sealed with this before it lands on a branch anyone can read.
       # Generate once with: openssl rand -base64 32
       TG_STATE_KEY: ${{ secrets.TG_STATE_KEY }}
-      BUDGET_SECONDS: ${{ github.event.inputs.session_seconds || '19800' }}
       SESSION_SECONDS: ${{ github.event.inputs.session_seconds || '19800' }}
       # A state checkpoint every five minutes inside the session, so a job that is killed
       # takes minutes with it rather than the session's offset and pending work.
