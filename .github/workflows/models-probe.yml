@@ -69,3 +69,38 @@ jobs:
               print("inference status:", status)
               print("inference body (first 600):", body[:600])
           PY
+
+  openrouter-free:
+    # Does this OpenRouter account (zero credits) actually answer on :free models?
+    # Prints model ids and status codes only - never the key, never a body.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Ask three :free models for one short reply
+        env:
+          KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: |
+          python3 - <<'PY2'
+          import json, os, urllib.request, urllib.error
+          key = os.environ.get("KEY") or ""
+          print("key present:", bool(key))
+          models = ["meta/muse-ember-1.1:free", "google/gemma-4-31b-it:free",
+                    "nvidia/nemotron-3.5-lightning:free"]
+          for m in models:
+              body = json.dumps({"model": m, "max_tokens": 40,
+                                 "messages": [{"role": "user", "content": "say ok"}]}).encode()
+              req = urllib.request.Request(
+                  "https://openrouter.ai/api/v1/chat/completions", data=body,
+                  headers={"Authorization": "Bearer " + key,
+                           "Content-Type": "application/json"})
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as r:
+                      doc = json.loads(r.read().decode())
+                  text = (doc.get("choices") or [{}])[0].get("message", {}).get("content") or ""
+                  print(m, "->", r.status, "text_len", len(text))
+              except urllib.error.HTTPError as e:
+                  msg = e.read().decode("utf-8", "replace")[:120]
+                  print(m, "->", e.code, msg.replace("\n", " "))
+              except Exception as e:
+                  print(m, "->", type(e).__name__, str(e)[:80])
+          PY2
