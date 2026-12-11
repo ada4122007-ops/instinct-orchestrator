@@ -1,0 +1,75 @@
+name: capability-probe
+# Two capabilities with no bot of their own, run end to end through the real queue:
+# chatgpt (an open OpenAI model on Cloudflare) and manus (the read-only web agent).
+# It submits one task for each, lets the service drain, and prints the status and the
+# first part of each answer. Nothing here touches the room or the repo.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GEMINI_MODELS: "gemini-3.5-flash-lite,gemini-3.5-flash,gemini-3-flash-preview"
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      EXTRA_PROVIDERS: openrouter,cloudflare
+      CLOUDFLARE_BASE_URL: https://ai-gateway.ada4122007.workers.dev/v1
+      CLOUDFLARE_API_KEY: ${{ secrets.CLOUDFLARE_AI_TOKEN }}
+      CLOUDFLARE_MODELS: "@cf/openai/gpt-oss-120b,@cf/zai-org/glm-4.7-flash"
+      OPENROUTER_MODELS: "meta/muse-ember-1.1:free,nvidia/nemotron-3.5-super-vl:free"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Submit one task per capability and drain the queue
+        run: |
+          set -eu
+          DIR="$RUNNER_TEMP/probe"
+          mkdir -p "$DIR"
+          export MODEL_USAGE_LOG="$DIR/model_usage.jsonl"
+          python3 - "$DIR" <<'PY'
+          import json, os, sys
+          d = sys.argv[1]
+          model_env = ["PATH", "HOME", "TMPDIR", "GEMINI_API_KEY", "GEMINI_MODELS",
+                       "EXTRA_PROVIDERS", "CLOUDFLARE_BASE_URL", "CLOUDFLARE_API_KEY",
+                       "CLOUDFLARE_MODELS", "OPENROUTER_API_KEY", "OPENROUTER_MODELS",
+                       "MODEL_USAGE_LOG"]
+          doc = {"base_dir": os.path.join(d, "data"), "model": "auto", "workers": 1,
+                 "poll_interval": 0.2, "attempt_timeout": 240, "max_attempts": 2,
+                 "shutdown_grace": 20, "exit_when_idle": True,
+                 "extra_workers": [
+                     {"id": "chatgpt", "capabilities": ["chatgpt"],
+                      "command": ["python3", "examples/cli_worker.py", "--", "python3",
+                                  "scripts/model_task.py",
+                                  "cloudflare/@cf/openai/gpt-oss-120b", "{prompt}"],
+                      "env_allow": model_env, "timeout": 300},
+                     {"id": "manus", "capabilities": ["manus"],
+                      "command": ["python3", "examples/cli_worker.py", "--", "python3",
+                                  "scripts/web_task.py", "{prompt}"],
+                      "env_allow": model_env, "timeout": 600},
+                 ]}
+          json.dump(doc, open(os.path.join(d, "service.json"), "w"), indent=1)
+          PY
+          python3 -m orchestrator.submit "اكتب فقرة قصيرة عن أهمية النوم للمذاكرة" \
+            --base-dir "$DIR/data" --requires chatgpt --id probe-chatgpt
+          python3 -m orchestrator.submit "افتح https://example.com وقولي العنوان الرئيسي اللي في الصفحة" \
+            --base-dir "$DIR/data" --requires manus --id probe-manus
+          timeout 600 python3 -m orchestrator.service "$DIR/service.json" > "$DIR/service.log" 2>&1 || true
+          echo "===== results"
+          python3 - "$DIR" <<'PY'
+          import glob, json, os, sys
+          d = sys.argv[1]
+          for path in sorted(glob.glob(os.path.join(d, "data", "results", "*.json"))):
+              doc = json.load(open(path))
+              out = doc.get("output") or {}
+              text = out.get("answer") if isinstance(out, dict) else out
+              print("---", doc.get("id"), doc.get("status"), doc.get("failure_kind") or "")
+              print("   ", (str(text or doc.get("error") or ""))[:400].replace("\n", " "))
+          usage = os.path.join(d, "model_usage.jsonl")
+          if os.path.exists(usage):
+              print("===== model usage")
+              for line in open(usage).read().splitlines()[-8:]:
+                  print("   ", line[:200])
+          PY
