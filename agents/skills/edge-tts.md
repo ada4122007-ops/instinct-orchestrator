@@ -1,4 +1,13 @@
-# edge-tts (Microsoft voices)
+---
+id: edge-tts
+name: edge-tts (Microsoft voices)
+url: https://pypi.org/project/edge-tts/
+what: text to speech in Arabic or English, free, with no key and no character limit
+use_when: something should be heard rather than read - an Arabic voice note, a narration, a summary for the way to a lecture
+needs_from_user: the text to speak
+execution: cli
+status: ready
+---
 
 **When:** the room must speak Arabic (or any language) out loud - a voice note, a
 read-back, a spoken summary.

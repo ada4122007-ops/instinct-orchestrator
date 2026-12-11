@@ -1,4 +1,14 @@
-# Mistral
+---
+id: mistral
+name: Mistral
+url: https://console.mistral.ai/
+what: European-hosted chat and embedding models
+use_when: a task wants a second model provider or embeddings
+needs_from_user: nothing yet - the account needs a paid subscription first
+execution: api
+status: needs_payment
+api: Mistral /v1/chat/completions with MISTRAL_API_KEY (present, but the account has no subscription)
+---
 
 **When:** an agent needs a European-hosted chat or embedding model.
 

@@ -1,4 +1,14 @@
-# GitHub Models
+---
+id: github-models
+name: GitHub Models
+url: https://models.github.ai
+what: models served from a GitHub account, no separate provider key
+use_when: only after the probe shows a catalog for this account - today it shows nothing
+needs_from_user: nothing can be done from here; the account is not served by the endpoint
+execution: api
+status: needs_owner_action
+api: models.github.ai returns 200 with the body "OK" and no catalog, from inside Actions and from outside
+---
 
 **When:** an agent wants an LLM without a separate provider key.
 
