@@ -71,36 +71,31 @@ jobs:
           PY
 
   openrouter-free:
-    # Does this OpenRouter account (zero credits) actually answer on :free models?
-    # Prints model ids and status codes only - never the key, never a body.
+    # Does the room's own client answer through OpenRouter on :free models, with an
+    # account that has zero credits? Runs the repository's real code path and prints
+    # only lengths and the first characters of the answer - never the key.
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Ask three :free models for one short reply
+      - uses: actions/checkout@v4
+      - name: Build the room's client on OpenRouter :free and ask one question
         env:
-          KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          EXTRA_PROVIDERS: openrouter
+          OPENROUTER_MODELS: "nvidia/nemotron-3.5-super-vl:free,google/gemma-4-31b-it:free"
+          GEMINI_API_KEY: ""
         run: |
           python3 - <<'PY2'
-          import json, os, urllib.request, urllib.error
-          key = os.environ.get("KEY") or ""
-          print("key present:", bool(key))
-          models = ["meta/muse-ember-1.1:free", "google/gemma-4-31b-it:free",
-                    "nvidia/nemotron-3.5-lightning:free"]
-          for m in models:
-              body = json.dumps({"model": m, "max_tokens": 500,
-                                 "messages": [{"role": "user", "content": "say ok"}]}).encode()
-              req = urllib.request.Request(
-                  "https://openrouter.ai/api/v1/chat/completions", data=body,
-                  headers={"Authorization": "Bearer " + key,
-                           "Content-Type": "application/json"})
-              try:
-                  with urllib.request.urlopen(req, timeout=60) as r:
-                      doc = json.loads(r.read().decode())
-                  text = (doc.get("choices") or [{}])[0].get("message", {}).get("content") or ""
-                  print(m, "->", r.status, "text_len", len(text))
-              except urllib.error.HTTPError as e:
-                  msg = e.read().decode("utf-8", "replace")[:120]
-                  print(m, "->", e.code, msg.replace("\n", " "))
-              except Exception as e:
-                  print(m, "->", type(e).__name__, str(e)[:80])
+          import os, sys
+          sys.path.insert(0, os.getcwd())
+          from orchestrator.service import build_client, real_provider_available
+          print("provider available:", real_provider_available(os.environ))
+          client = build_client({"model": "auto", "mock_reply": None, "mock_delay": 0.0}, os.environ)
+          print("client:", type(client).__name__)
+          try:
+              out = client.generate("اكتب سطر واحد بالعربي عن البحر", timeout=90)
+              print("answer length:", len(out or ""))
+              print("answer head:", (out or "")[:120])
+          except Exception as e:
+              print("generate failed:", type(e).__name__, str(e)[:200])
           PY2
