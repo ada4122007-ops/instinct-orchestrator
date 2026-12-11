@@ -61,7 +61,7 @@ def _rooms(value):
     for item in value:
         if not isinstance(item, dict):
             raise ConfigError("every room must be an object")
-        unknown = set(item) - {"chat_id", "thread_id", "agent", "allowed_users"}
+        unknown = set(item) - {"chat_id", "thread_id", "agent", "allowed_users", "mode"}
         if unknown:
             raise ConfigError("room has unknown keys: %s" % ", ".join(sorted(unknown)))
         if "chat_id" not in item or "agent" not in item:
@@ -70,6 +70,11 @@ def _rooms(value):
         chat_id = item["chat_id"]
         if isinstance(chat_id, bool) or not isinstance(chat_id, int):
             raise ConfigError("rooms.chat_id must be an integer")
+        # chat_id 0 on a group room means "whichever group this bot is put in": the
+        # shared group does not exist until someone creates it, and the front has to
+        # be running to read its id out of the log. Only the owner can trigger it.
+        if chat_id == 0 and _room_mode(item.get("mode")) != "group":
+            raise ConfigError("rooms.chat_id 0 is only allowed for a group room")
         thread = item.get("thread_id")
         if thread is not None and (isinstance(thread, bool) or not isinstance(thread, int)):
             raise ConfigError("rooms.thread_id must be an integer")
@@ -77,9 +82,19 @@ def _rooms(value):
             "chat_id": int(chat_id),
             "thread_id": int(thread) if thread is not None else None,
             "agent": str(item["agent"]).strip().lstrip("@").lower(),
+            "mode": _room_mode(item.get("mode")),
             "allowed_users": _int_list(item.get("allowed_users") or [], "rooms.allowed_users"),
         })
     return out
+
+
+def _room_mode(value):
+    """solo: every message in the room is this agent's task. group: only the ones
+    addressed to this bot (a mention of its username, or a reply to it)."""
+    mode = (value or "solo")
+    if mode not in ("solo", "group"):
+        raise ConfigError("rooms.mode must be solo or group, got %r" % (mode,))
+    return mode
 
 
 def _int_list(value, where, allow_empty=True):

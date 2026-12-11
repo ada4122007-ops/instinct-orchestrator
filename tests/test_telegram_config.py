@@ -49,7 +49,7 @@ class ConfigTests(unittest.TestCase):
             {"chat_id": -1005706228906, "thread_id": 11, "agent": "@Gemini"},
             {"chat_id": -1005706228906, "agent": "perplexity", "allowed_users": [5]},
         ]))
-        self.assertEqual(cfg["rooms"][0], {"chat_id": -1005706228906, "thread_id": 11,
+        self.assertEqual(cfg["rooms"][0], {"chat_id": -1005706228906, "thread_id": 11, "mode": "solo",
                                            "agent": "gemini", "allowed_users": []})
         self.assertEqual(cfg["rooms"][1]["thread_id"], None)
         self.assertEqual(cfg["rooms"][1]["allowed_users"], [5])

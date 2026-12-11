@@ -39,6 +39,7 @@ jobs:
       TG_TOKEN_ENV: TELEGRAM_ROOM_BOT_TOKEN
       TELEGRAM_ROOM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_GEMINI }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GEMINI_MODELS: "gemini-3.5-flash,gemini-3.1-flash-lite"
       GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
       OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
       EXTRA_PROVIDERS: cloudflare,openrouter
@@ -111,7 +112,7 @@ jobs:
         if: steps.ready.outputs.run == 'yes'
         env:
           # One room: the owner's own chat, answered by this agent and nobody else.
-          TG_ROOMS: '[{"chat_id": ${{ vars.TG_OWNER_ID }}, "agent": "gemini"}]'
+          TG_ROOMS: '[{"chat_id": ${{ vars.TG_OWNER_ID }}, "agent": "gemini"}, {"chat_id": 0, "agent": "gemini", "mode": "group", "allowed_users": [${{ vars.TG_OWNER_ID }}]}]'
         run: sh scripts/telegram_room_run.sh
   perplexity:
     concurrency:
@@ -135,6 +136,7 @@ jobs:
       TG_TOKEN_ENV: TELEGRAM_ROOM_BOT_TOKEN
       TELEGRAM_ROOM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_PERPLEXITY }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GEMINI_MODELS: "gemini-3.5-flash,gemini-3.1-flash-lite"
       GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
       OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
       EXTRA_PROVIDERS: cloudflare,openrouter
@@ -207,7 +209,7 @@ jobs:
         if: steps.ready.outputs.run == 'yes'
         env:
           # One room: the owner's own chat, answered by this agent and nobody else.
-          TG_ROOMS: '[{"chat_id": ${{ vars.TG_OWNER_ID }}, "agent": "perplexity"}]'
+          TG_ROOMS: '[{"chat_id": ${{ vars.TG_OWNER_ID }}, "agent": "perplexity"}, {"chat_id": 0, "agent": "perplexity", "mode": "group", "allowed_users": [${{ vars.TG_OWNER_ID }}]}]'
         run: sh scripts/telegram_room_run.sh
   chatgpt:
     concurrency:
@@ -231,6 +233,7 @@ jobs:
       TG_TOKEN_ENV: TELEGRAM_ROOM_BOT_TOKEN
       TELEGRAM_ROOM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_CHATGPT }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GEMINI_MODELS: "gemini-3.5-flash,gemini-3.1-flash-lite"
       GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
       OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
       EXTRA_PROVIDERS: cloudflare,openrouter
@@ -303,7 +306,7 @@ jobs:
         if: steps.ready.outputs.run == 'yes'
         env:
           # One room: the owner's own chat, answered by this agent and nobody else.
-          TG_ROOMS: '[{"chat_id": ${{ vars.TG_OWNER_ID }}, "agent": "chatgpt"}]'
+          TG_ROOMS: '[{"chat_id": ${{ vars.TG_OWNER_ID }}, "agent": "chatgpt"}, {"chat_id": 0, "agent": "chatgpt", "mode": "group", "allowed_users": [${{ vars.TG_OWNER_ID }}]}]'
         run: sh scripts/telegram_room_run.sh
   opencode:
     concurrency:
@@ -327,6 +330,7 @@ jobs:
       TG_TOKEN_ENV: TELEGRAM_ROOM_BOT_TOKEN
       TELEGRAM_ROOM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_OPENCODE }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GEMINI_MODELS: "gemini-3.5-flash,gemini-3.1-flash-lite"
       GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
       OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
       EXTRA_PROVIDERS: cloudflare,openrouter
@@ -399,7 +403,7 @@ jobs:
         if: steps.ready.outputs.run == 'yes'
         env:
           # One room: the owner's own chat, answered by this agent and nobody else.
-          TG_ROOMS: '[{"chat_id": ${{ vars.TG_OWNER_ID }}, "agent": "opencode"}]'
+          TG_ROOMS: '[{"chat_id": ${{ vars.TG_OWNER_ID }}, "agent": "opencode"}, {"chat_id": 0, "agent": "opencode", "mode": "group", "allowed_users": [${{ vars.TG_OWNER_ID }}]}]'
         run: sh scripts/telegram_room_run.sh
   manus:
     concurrency:
@@ -423,6 +427,7 @@ jobs:
       TG_TOKEN_ENV: TELEGRAM_ROOM_BOT_TOKEN
       TELEGRAM_ROOM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_MANUS }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GEMINI_MODELS: "gemini-3.5-flash,gemini-3.1-flash-lite"
       GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
       OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
       EXTRA_PROVIDERS: cloudflare,openrouter
@@ -495,5 +500,5 @@ jobs:
         if: steps.ready.outputs.run == 'yes'
         env:
           # One room: the owner's own chat, answered by this agent and nobody else.
-          TG_ROOMS: '[{"chat_id": ${{ vars.TG_OWNER_ID }}, "agent": "manus"}]'
+          TG_ROOMS: '[{"chat_id": ${{ vars.TG_OWNER_ID }}, "agent": "manus"}, {"chat_id": 0, "agent": "manus", "mode": "group", "allowed_users": [${{ vars.TG_OWNER_ID }}]}]'
         run: sh scripts/telegram_room_run.sh

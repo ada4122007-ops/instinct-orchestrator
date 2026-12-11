@@ -209,3 +209,102 @@ class SoloGreetingTests(unittest.TestCase):
         self.say("اهلا")
         self.assertEqual(len(self.queue.tasks), 1)
         self.assertNotIn("@", self.api.last()["text"].split("\n")[0])
+
+
+class SharedGroupTests(unittest.TestCase):
+    """All the agents' bots in one group: every bot sees every message, only the one
+    the owner addressed answers, and the others stay silent with the context."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def make(self, bot_username):
+        self.bridge, self.api, self.queue, self.clock = tg_support.bridge_fixture(
+            self.dir, rooms=[{"chat_id": CHAT, "agent": "gemini", "mode": "group"}])
+        self.bridge.bot_username = bot_username
+        self.bridge.bot_id = self.api.bot_id
+        return self.bridge
+
+    def say(self, text, **kw):
+        self.api.push(text, **kw)
+        self.bridge.poll_once()
+
+    def test_a_mention_of_this_bot_is_answered(self):
+        self.make("Geminiagent001_bot")
+        self.say("@Geminiagent001_bot لخص الفصل الأول")
+        self.assertEqual(len(self.queue.tasks), 1)
+        _id, task = self.queue.last_task()
+        self.assertIn("لخص الفصل الأول", task["prompt"])
+        # the mention is stripped from the task itself (it stays in the room context)
+        self.assertIn("TASK\nلخص الفصل الأول", task["prompt"])
+
+    def test_a_message_for_another_bot_is_left_alone(self):
+        self.make("Geminiagent001_bot")
+        self.say("@Perplexityagent003_bot دوّر على المصدر")
+        self.assertEqual(self.queue.tasks, {})
+
+    def test_an_unaddressed_group_message_gets_no_task(self):
+        self.make("Geminiagent001_bot")
+        self.say("صباح الخير يا جماعة")
+        self.assertEqual(self.queue.tasks, {})
+
+    def test_a_reply_to_this_bot_is_answered(self):
+        self.make("Geminiagent001_bot")
+        self.say("كمل", reply_to_bot=True)
+        self.assertEqual(len(self.queue.tasks), 1)
+
+    def test_the_silent_bot_still_keeps_the_context(self):
+        self.make("Geminiagent001_bot")
+        self.say("@Perplexityagent003_bot دوّر على دراسة عن النوم")
+        self.say("@Geminiagent001_bot لخصها")
+        _id, task = self.queue.last_task()
+        self.assertIn("دراسة عن النوم", task["prompt"])
+
+
+GROUP = -1009876543210
+
+
+class WildcardGroupTests(unittest.TestCase):
+    """The shared group is created after the front is deployed, so its chat id is not
+    known when the config is written: a group room with chat_id 0 serves whichever
+    group the bot is put in, and only the owner can trigger it."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def make(self, allowed_users=None):
+        self.bridge, self.api, self.queue, self.clock = tg_support.bridge_fixture(
+            self.dir,
+            rooms=[{"chat_id": 0, "agent": "gemini", "mode": "group",
+                    "allowed_users": allowed_users or []}])
+        self.bridge.bot_username = "Geminiagent001_bot"
+        self.bridge.bot_id = self.api.bot_id
+        return self.bridge
+
+    def test_a_mention_in_an_unknown_group_is_answered_and_the_id_is_logged(self):
+        self.make()
+        events = []
+        self.bridge._logger = lambda event, fields: events.append((event, fields))
+        self.api.push("@Geminiagent001_bot لخص الفصل الأول", chat_id=GROUP)
+        self.bridge.poll_once()
+        self.assertEqual(len(self.queue.tasks), 1)
+        seen = [f for e, f in events if e == "group_chat_seen"]
+        self.assertTrue(seen)
+        self.assertEqual(seen[0]["chat_id"], GROUP)
+
+    def test_a_group_room_limited_to_the_owner_ignores_other_people(self):
+        self.make(allowed_users=[1])
+        self.api.push("@Geminiagent001_bot لخص الفصل الأول", chat_id=GROUP)
+        self.bridge.poll_once()
+        self.assertEqual(self.queue.tasks, {})
+
+    def test_chat_id_zero_is_refused_outside_a_group_room(self):
+        from orchestrator.telegram.config import ConfigError, _rooms
+        with self.assertRaises(ConfigError):
+            _rooms([{"chat_id": 0, "agent": "gemini"}])
