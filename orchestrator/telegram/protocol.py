@@ -233,7 +233,11 @@ def route(incoming, roster, bot_username=None, addressed_only=True):
         return Route(KIND_AGENT, incoming, text=body, agents=mentioned)
 
     # 5. the leader
-    addressed = own_mention or incoming.reply_to_bot or not addressed_only
+    # A private chat is the conversation: there is no room around the message to be
+    # addressed to, so a direct message does not need an @mention to reach the leader.
+    # In a group the message has to say it is for the bot, or be a reply to it.
+    private = (incoming.chat_type or "").lower() == "private"
+    addressed = own_mention or incoming.reply_to_bot or private or not addressed_only
     if not addressed:
         return Route(KIND_IGNORE, incoming, text=body,
                      reason="not addressed: no @%s and no reply to the bot"

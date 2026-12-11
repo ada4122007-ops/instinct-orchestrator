@@ -71,6 +71,8 @@ so the room uses the same shape: `scripts/telegram_room_run.sh` plus
 `.github/workflows/telegram-room.yml`.
 
     cron "*/5 * * * *"       a 4m40s window every 5 minutes: the shortest interval GitHub accepts
+    who may talk             allowed_chats: the room and the owner's private chat (a private
+                             chat id is the person's user id); allowed_users: the owner
     state                    branch telegram-state: data/ (db, inbox, results) and telegram-state.json
     overlap                  concurrency group telegram-room; a second run waits, and only the
                              newest waiting run is kept, so a tick with nowhere to go is dropped

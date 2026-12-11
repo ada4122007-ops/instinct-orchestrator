@@ -9,6 +9,13 @@ import tg_support  # noqa: E402
 from orchestrator.telegram import protocol  # noqa: E402
 from orchestrator.telegram.roster import load as load_roster  # noqa: E402
 
+def _incoming(text, chat_type="supergroup", reply_to_bot=False, from_bot=False):
+    return protocol.Incoming(update_id=1, chat_id=-100 if chat_type != "private" else 6614222533,
+                             chat_type=chat_type, message_id=1, user_id=6614222533,
+                             username="abdallah", text=text, from_bot=from_bot,
+                             reply_to_bot=reply_to_bot)
+
+
 BOT = "InstinctagentBot"
 CHAT = -1005706228906
 
@@ -174,9 +181,11 @@ class LeaderTests(Base):
         r = self.route("لخص المحاضرة", chat_type="private", addressed_only=False)
         self.assertEqual(r.kind, protocol.KIND_LEADER)
 
-    def test_a_private_chat_with_addressing_on_still_needs_a_mention(self):
+    def test_a_private_chat_needs_no_mention_even_with_addressing_on(self):
+        # addressed_only is about the room: in a direct message the message is for the
+        # bot by construction, and requiring an @mention there means no reply at all.
         r = self.route("لخص المحاضرة", chat_type="private", addressed_only=True)
-        self.assertEqual(r.kind, protocol.KIND_IGNORE)
+        self.assertEqual(r.kind, protocol.KIND_LEADER)
 
 
 class ConfirmTests(Base):
@@ -210,3 +219,29 @@ class AliasTests(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+class PrivateChatTests(unittest.TestCase):
+    """A direct message is already addressed to the bot; the room is the conversation."""
+
+    def setUp(self):
+        from orchestrator.telegram import roster as roster_mod
+        import os
+        self.roster = roster_mod.load(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                   "..", "agents", "team.json"))
+
+    def test_a_direct_message_reaches_the_leader_without_a_mention(self):
+        r = protocol.route(_incoming("ايه اخبار الطابور؟", chat_type="private"),
+                           self.roster, BOT, addressed_only=True)
+        self.assertEqual(r.kind, protocol.KIND_LEADER)
+        self.assertEqual(r.text, "ايه اخبار الطابور؟")
+
+    def test_the_same_message_in_the_group_still_needs_to_be_addressed(self):
+        r = protocol.route(_incoming("ايه اخبار الطابور؟"), self.roster, BOT,
+                           addressed_only=True)
+        self.assertEqual(r.kind, protocol.KIND_IGNORE)
+
+    def test_a_direct_message_with_an_agent_mention_still_goes_to_that_agent(self):
+        r = protocol.route(_incoming("@gemini لخص المحاضرة", chat_type="private"),
+                           self.roster, BOT, addressed_only=True)
+        self.assertEqual(r.kind, protocol.KIND_AGENT)
+        self.assertEqual(r.agents, ["gemini"])
