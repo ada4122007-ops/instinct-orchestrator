@@ -38,7 +38,10 @@ doc = {
     "token_file": None,
     "allowed_chats": [int(c) for c in chats.replace(" ", "").split(",") if c],
     "allowed_users": [int(u) for u in users.replace(" ", "").split(",") if u],
-    "addressed_only": True,
+    # The owner's own room: a message he writes there is for the room, not something
+    # to be ignored because it did not name the bot. allowed_users is what keeps
+    # strangers out, not this flag.
+    "addressed_only": os.environ.get("TG_ADDRESSED_ONLY", "0") == "1",
     "roster": os.path.abspath(roster),
     "state_file": os.path.join(state, "telegram-state.json"),
     "poll_timeout": 25,
