@@ -54,7 +54,10 @@ doc = {
     "stall_notice": 120,
     "send_interval": 1.0,
     "default_agent": os.environ.get("TG_DEFAULT_AGENT") or "gemini",
-    "leader": {"enabled": True, "timeout": 30},
+    # An agent's own bot answers every DM itself: no leader, no @, one agent per chat.
+    # TG_ROOMS is the JSON list of solo rooms; empty means the old team room.
+    "rooms": json.loads(os.environ.get("TG_ROOMS") or "[]"),
+    "leader": {"enabled": os.environ.get("TG_LEADER", "1") == "1", "timeout": 30},
     "redact_env": [token_env, "GEMINI_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY"],
     "log_file": os.path.join(state, "telegram.log"),
     "token_guard": {"enabled": True, "reserved_env": ["TELEGRAM_BOT_TOKEN",
