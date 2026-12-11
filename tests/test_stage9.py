@@ -292,6 +292,23 @@ class TestProviderConfig(unittest.TestCase):
         self.assertEqual(specs[0]["models"], ["m1", "m2"])
         self.assertEqual(specs[1]["base_url"], "https://openrouter.ai/api/v1")
 
+    def test_cloudflare_workers_ai_is_reachable_as_an_openai_compatible_provider(self):
+        # Cloudflare Workers AI through the room's own gateway Worker: no preset, so
+        # every piece comes from the environment. Verified against the real endpoint
+        # on 2026-12-11 (gpt-oss-120b answered in Arabic through build_client).
+        specs, skipped = alt_provider_specs({
+            "EXTRA_PROVIDERS": "cloudflare",
+            "CLOUDFLARE_BASE_URL": "https://ai-gateway.example.workers.dev/v1",
+            "CLOUDFLARE_API_KEY": "gw",
+            "CLOUDFLARE_MODELS": "@cf/openai/gpt-oss-120b,@cf/zai-org/glm-4.7-flash",
+        })
+        self.assertEqual(skipped, [])
+        self.assertEqual(specs[0]["provider"], "cloudflare")
+        self.assertEqual(specs[0]["base_url"], "https://ai-gateway.example.workers.dev/v1")
+        self.assertEqual(specs[0]["models"],
+                         ["@cf/openai/gpt-oss-120b", "@cf/zai-org/glm-4.7-flash"])
+        self.assertEqual(specs[0]["key"], "gw")
+
     def test_missing_key_provider_is_skipped_cleanly_with_reason(self):
         specs, skipped = alt_provider_specs({"EXTRA_PROVIDERS": "groq,openrouter", "GROQ_MODELS": "m",
                                              "OPENROUTER_API_KEY": "  ", "OPENROUTER_MODELS": "x"})
