@@ -31,7 +31,7 @@ Three things make it a room rather than a chat box:
 | `@gemini لخص المحاضرة` | one task for gemini, ack, then its verified answer |
 | `@gemini ... @research ...` | one task per mentioned agent (fan-out) |
 | `/task @gemini ...` | same as a mention, without the leader's judgement |
-| `@InstinctagentBot إيه أخبار الطابور؟` | the leader answers, or dispatches |
+| `@<the room's bot> إيه أخبار الطابور؟` | the leader answers, or dispatches |
 | a reply to the bot | the leader, without needing a mention |
 | anything unaddressed in a group | **ignored**: it is somebody else's conversation |
 | anything in a private chat | the leader (set `addressed_only: false`) |
@@ -215,10 +215,14 @@ cancel a task).
 
 ## To switch it on
 
-1. **A bot of its own.** Create a new bot in @BotFather for the room. **Do not reuse the
-   group bridge's token** (`@InstinctagentBot`): that token already has a poller, and two
-   pollers take each other's updates (see "One bot token, one poller"). Put the new token
-   in a file:
+1. **A token with one poller.** The room does not care which bot it is, or what it is
+   called: it reads the name and the id from the token itself (`getMe`) at startup, so the
+   same build serves a fresh bot, a renamed one, or the bot the room already has. What it
+   does care about is that **no other process polls this token**: two pollers take each
+   other's updates (see "One bot token, one poller"). Reusing the bot the group bridge was
+   on is fine once the bridge's old token is dead (renewing a token in @BotFather kills
+   the old one, and a bridge left running with it just gets `401`); reusing a token that
+   is still being polled somewhere is not. Put the token in a file:
 
         install -m 600 /dev/null /srv/orchestrator/secrets/telegram.token
         printf '%s\n' '<token>' > /srv/orchestrator/secrets/telegram.token

@@ -35,3 +35,9 @@ sqlite database still answers (3 tasks), plaintext gone from the tip. Nothing wa
 test_orch_state_migration   19 tests OK   (one added: the workflow points at orchestrator-state-sealed)
 test_p6_actions_run         15 tests OK
 test_telegram_workflow      12 tests OK
+
+--- the bot's identity comes from the token ---
+
+app/config: build() now reads getMe once and uses that username; a reserved name that is
+the config's own token source is dropped instead of refused.
+test_telegram_* (9 modules)  206 tests OK

@@ -59,6 +59,18 @@ def build(cfg, *, environ=None, api=None, queue=None, generate=None,
         queue = build_queue(cfg, environ)
     team = roster_mod.load(cfg["roster"])
     notes = []
+    # Who the bot is comes from Telegram, not from the config or the code: the same
+    # build has to work for whatever bot the owner points it at, under whatever name
+    # he gave it in @BotFather. getMe is read-only and is the one call that answers it.
+    bot_username = cfg.get("bot_username")
+    if not bot_username:
+        getme = getattr(api, "get_me", None)
+        if callable(getme):
+            try:
+                me = getme() or {}
+                bot_username = str(me.get("username") or "").lstrip("@") or None
+            except Exception as e:  # noqa: BLE001 - a token that cannot identify itself is reported
+                notes.append("could not read the bot identity (getMe): %s" % type(e).__name__)
     if generate is None:
         generate, why = build_generate(cfg, environ)
         if why:
@@ -78,7 +90,7 @@ def build(cfg, *, environ=None, api=None, queue=None, generate=None,
             return _collect(cfg["base_dir"])
     kwargs = {"allowed_chats": cfg["allowed_chats"],
               "allowed_users": cfg["allowed_users"],
-              "bot_username": cfg.get("bot_username"),
+              "bot_username": bot_username,
               "bot_id": getattr(api, "bot_id", None),
               "addressed_only": cfg["addressed_only"],
               "poll_timeout": cfg["poll_timeout"],

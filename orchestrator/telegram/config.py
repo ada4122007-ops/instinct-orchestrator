@@ -169,10 +169,16 @@ def load(path):
         value = guard.get(key) or []
         if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
             raise ConfigError("token_guard.%s must be a list of names" % key)
+    # The guard exists to catch *another* process's token. A reserved name that is the
+    # very source this config reads its own token from is not a conflict, it is the same
+    # token, and refusing it would stop a correct setup: drop those two, nothing else.
+    own_env = cfg.get("token_env")
+    own_file = cfg.get("token_file")
     cfg["token_guard"] = {
         "enabled": bool(guard.get("enabled", True)),
-        "reserved_env": list(guard.get("reserved_env") or []),
-        "reserved_files": [resolve(p) for p in (guard.get("reserved_files") or [])],
+        "reserved_env": [n for n in (guard.get("reserved_env") or []) if n != own_env],
+        "reserved_files": [p for p in [resolve(x) for x in (guard.get("reserved_files") or [])]
+                           if p != own_file],
         "lock_dir": resolve(guard.get("lock_dir") or "/tmp"),
     }
     cfg["path"] = os.path.abspath(path)

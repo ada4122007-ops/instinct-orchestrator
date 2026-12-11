@@ -55,7 +55,7 @@ jobs:
         run: |
           set -eu
           if [ -z "${TELEGRAM_ROOM_BOT_TOKEN:-}" ]; then
-            echo "::error::TELEGRAM_ROOM_BOT_TOKEN is not set. Create a bot for the room in @BotFather and add the token under Settings > Secrets and variables > Actions. Do not reuse the group bridge's token: one token has one poller."
+            echo "::error::TELEGRAM_ROOM_BOT_TOKEN is not set. Put the room bot's token from @BotFather under Settings > Secrets and variables > Actions. Any bot works: the room reads its name from the token. What matters is that no other process polls this same token - one token has one poller."
             exit 1
           fi
           if [ -z "${TG_ALLOWED_CHATS:-}" ]; then

@@ -138,6 +138,46 @@ class BuildTests(unittest.TestCase):
             app_mod.build(self.cfg(default_agent="claude"), environ={},
                           api=tg_support.FakeTelegram(), queue=tg_support.FakeQueue())
 
+    def test_the_bot_identity_is_learned_from_get_me(self):
+        # The same build must work for whatever bot the owner points it at, whatever he
+        # named it in @BotFather: the name comes from the token, never from the config.
+        api = tg_support.FakeTelegram(username="AIAgentsBot")
+        bridge = app_mod.build(self.cfg(), environ={}, api=api,
+                               queue=tg_support.FakeQueue())
+        self.assertEqual(bridge.bot_username, "AIAgentsBot")
+
+    def test_an_unreadable_identity_is_reported_not_fatal(self):
+        api = tg_support.FakeTelegram()
+        api.get_me = lambda: (_ for _ in ()).throw(RuntimeError("401 Unauthorized"))
+        bridge = app_mod.build(self.cfg(), environ={}, api=api,
+                               queue=tg_support.FakeQueue())
+        self.assertIsNone(bridge.bot_username)
+        self.assertTrue(any("getMe" in n for n in bridge.notes))
+
+    def test_a_reserved_name_that_is_the_rooms_own_source_is_not_a_conflict(self):
+        # The sample config reserves TELEGRAM_BOT_TOKEN while reading its own token from
+        # it; that is the same token, not a second poller, so it must not stop the room.
+        cfg = self.cfg(token_file=None, token_env="TELEGRAM_BOT_TOKEN",
+                       token_guard={"reserved_env": ["TELEGRAM_BOT_TOKEN",
+                                                     "TELEGRAM_BRIDGE_TOKEN"],
+                                    "reserved_files": []})
+        self.assertEqual(cfg["token_guard"]["reserved_env"], ["TELEGRAM_BRIDGE_TOKEN"])
+
+    def test_a_different_reserved_token_still_refuses(self):
+        # The one-poller rule still holds for another process's token: only the room's
+        # own source is exempt.
+        other = os.path.join(self.dir, "bridge.token")
+        with open(other, "w") as f:
+            f.write("123456:AAHfake-token-for-tests\n")     # the same value as bot.token
+        cfg = self.cfg(token_guard={"reserved_env": [], "reserved_files": [other]})
+        with self.assertRaises(Exception) as caught:
+            app_mod.build(cfg, environ={}, api=None, queue=tg_support.FakeQueue())
+        self.assertIn("bridge.token", str(caught.exception))
+
+    def test_the_rooms_own_token_file_is_not_a_reserved_file(self):
+        cfg = self.cfg(token_guard={"reserved_env": [], "reserved_files": ["bot.token"]})
+        self.assertEqual(cfg["token_guard"]["reserved_files"], [])
+
     def test_the_shipped_sample_config_loads(self):
         sample = os.path.join(tg_support.REPO, "deploy", "telegram.config.sample.json")
         with open(sample, encoding="utf-8") as f:
