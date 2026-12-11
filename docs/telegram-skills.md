@@ -15,11 +15,12 @@ A tool that needs one is marked `needs_key` and stays that way until the owner a
 | `ready` | a key or a connection is in place and the room can run it |
 | `needs_key` | the tool has an API, and the key is not here |
 | `needs_connection` | it has to be driven in a browser with the owner's account, or needs an instance of his |
+| `needs_owner_action` | the key works, but only the owner can clear it: accept a model's terms, click an approval |
 | `owner_only` | it runs on his own machine (dictation, meeting notes); the room cannot call it |
 
-Today exactly one tool is `ready`: Gemini, the model the room already runs on. Every
-other file says what it needs, and the leader is instructed to say that in one line
-rather than claim the tool did something.
+Two tools are `ready`: Gemini, the model the room already runs on, and Groq's Whisper for
+transcription. Every other file says what it needs, and the leader is instructed to say
+that in one line rather than claim the tool did something.
 
 ## The tools
 
@@ -36,6 +37,8 @@ rather than claim the tool did something.
 | `genspark` | Genspark | an agent that researches a site or a topic and returns a structured briefing page | browser | needs_connection |
 | `granola` | Granola | meeting and lecture notes: transcript, summary, action items, and questions asked afterwards | none | owner_only |
 | `grok` | Grok | xAI's model: very recent information, and image or video generation in the app | api | needs_key |
+| `groq-tts` | Groq Orpheus | text to Arabic speech | api | needs_owner_action |
+| `groq-whisper` | Groq Whisper | voice note or recording to text, Arabic included | api | ready |
 | `hedra` | Hedra | talking-head video: a still image plus audio becomes a lip-synced character video | browser | needs_connection |
 | `make` | Make | hosted automation with a visual builder and thousands of app connectors | api | needs_key |
 | `n8n` | n8n | self-hosted automation: triggers and steps that run recurring work | api | needs_connection |
@@ -112,3 +115,14 @@ credits. Free models on OpenRouter work, but they are not the tools this list is
 Groq also lists `canopylabs/orpheus-arabic-saudi` (Arabic speech) and `whisper-large-v3-turbo`
 (transcription). Those are not ElevenLabs and no skill claims them; they are worth a look
 before buying a voice subscription.
+
+### The voice path, checked the same day
+
+| call | result |
+| --- | --- |
+| `POST /audio/transcriptions` with a 1-second tone | 200, empty text (silence is not an error) |
+| `POST /audio/transcriptions` with a real Arabic recording, `language=ar` | 200, "شكرا" |
+| `POST /audio/speech` with `canopylabs/orpheus-arabic-saudi` | **400 `model_terms_required`** - the account admin has to accept the model's terms in the Groq console |
+
+So transcription is live today and speech is one click away, with no subscription either
+way. The click is the owner's: nothing here accepts terms on his behalf.

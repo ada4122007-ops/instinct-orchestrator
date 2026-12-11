@@ -23,7 +23,9 @@ One file per tool, ``agents/skills/<id>.md``::
 ``execution`` is how the tool is actually driven - ``api``, ``browser``, ``cli`` or
 ``none`` when it only runs on the owner's own machine. ``status`` is the truth about
 this room today: ``ready`` (a key is in place), ``needs_key``, ``needs_connection``
-(a browser session or an account this room does not have), or ``owner_only``.
+(a browser session or an account this room does not have), ``needs_owner_action``
+(the key works but the owner has to accept terms or click something only he can), or
+``owner_only``.
 
 Nothing here invents a capability. A skill file is a description and a set of limits;
 it never claims a tool works from the room when it does not.
@@ -32,7 +34,8 @@ import os
 import re
 
 EXECUTIONS = ("api", "browser", "cli", "none")
-STATUSES = ("ready", "needs_key", "needs_connection", "owner_only")
+STATUSES = ("ready", "needs_key", "needs_connection", "needs_owner_action",
+            "owner_only")
 REQUIRED = ("id", "name", "what", "use_when", "needs_from_user", "execution", "status")
 
 ID_OK = re.compile(r"^[a-z0-9][a-z0-9-]{1,40}$")

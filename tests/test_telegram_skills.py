@@ -27,6 +27,8 @@ WANTED = [
     "recraft", "napkin", "flora", "wispr-flow", "granola", "tana", "hedra", "claude",
     "canva-ai", "gemini", "chatgpt", "genspark", "grok", "perplexity", "notebooklm",
     "gamma", "cursor", "elevenlabs", "n8n", "make",
+    # added after the keys were tested: the voice path the room can actually run
+    "groq-whisper", "groq-tts",
 ]
 
 
@@ -46,10 +48,10 @@ class DirectoryTests(unittest.TestCase):
             self.assertIn(skill.status, skills_mod.STATUSES, skill.id)
 
     def test_only_a_tool_with_a_key_in_this_repository_is_ready(self):
-        ready = [s.id for s in self.skills if s.status == "ready"]
-        # Gemini is the room's own model; nothing else has a key here, and no file
-        # may claim otherwise without one.
-        self.assertEqual(ready, ["gemini"])
+        ready = sorted(s.id for s in self.skills if s.status == "ready")
+        # Gemini is the room's own model and Groq's Whisper is the one other key that
+        # answers today. Nothing else has a working key, and no file may claim it does.
+        self.assertEqual(ready, ["gemini", "groq-whisper"])
 
     def test_a_tool_that_needs_a_key_says_so_and_names_it(self):
         for skill in self.skills:
