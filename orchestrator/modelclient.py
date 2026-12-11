@@ -541,7 +541,8 @@ class OpenAICompatClient(ModelClient):
     once without it. Errors use the same taxonomy as GeminiModelClient."""
 
     def __init__(self, *, base_url, model, provider="openai-compat", api_key=None, key_env=None,
-                 opener=None, default_timeout=DEFAULT_TIMEOUT, json_mode=True):
+                 opener=None, default_timeout=DEFAULT_TIMEOUT, json_mode=True,
+                 unwrap_text=False):
         if not isinstance(base_url, str) or not base_url.startswith(("https://", "http://")):
             raise ValueError("base_url must start with https:// or http://")
         self.base_url = base_url.rstrip("/")
@@ -553,6 +554,10 @@ class OpenAICompatClient(ModelClient):
         self._opener = opener or urllib.request.urlopen
         self.default_timeout = float(default_timeout)
         self.json_mode = bool(json_mode)
+        # Some gateways wrap the answer in {"text": "..."} / {"response": "..."}. The
+        # room's own provider entries unwrap it; a directly constructed client keeps
+        # the raw content so nothing else changes behaviour.
+        self.unwrap_text = bool(unwrap_text)
 
     def last_call(self):
         """Single-model client: the model that answered is always this one."""
@@ -665,7 +670,28 @@ class OpenAICompatClient(ModelClient):
             content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
         if not isinstance(content, str) or not content.strip():
             raise EmptyModelResponse("%s reply contained no text" % self.provider)
-        return content.strip()
+        return unwrap_json_text(content.strip()) if self.unwrap_text else content.strip()
+
+
+def unwrap_json_text(text):
+    """Some OpenAI-compatible gateways (OpenRouter, notably on :free models) put the
+    answer inside a JSON string: {"text": "..."} or {"response": "..."}. The room must
+    show prose, not the wrapper. Only a single-key text/response/answer object is
+    unwrapped; anything else is returned untouched, so real JSON answers survive."""
+    stripped = text.strip()
+    if not stripped.startswith("{") or not stripped.endswith("}"):
+        return stripped
+    try:
+        doc = json.loads(stripped)
+    except ValueError:
+        return stripped
+    if not isinstance(doc, dict):
+        return stripped
+    for key in ("text", "response", "answer"):
+        value = doc.get(key)
+        if isinstance(value, str) and value.strip() and len(doc) == 1:
+            return value.strip()
+    return stripped
 
 
 class FallbackChain(ModelClient):

@@ -281,6 +281,18 @@ class TestCrossProviderChain(unittest.TestCase):
 ENV_BASE = {"GEMINI_API_KEY": "gk"}
 
 
+class TestJsonWrappedText(unittest.TestCase):
+    def test_a_gateway_that_wraps_the_answer_in_json_is_unwrapped(self):
+        from orchestrator.modelclient import unwrap_json_text
+        self.assertEqual(unwrap_json_text('{"text": "نص عربي"}'), "نص عربي")
+        self.assertEqual(unwrap_json_text('{"response": "ok"}'), "ok")
+        # real JSON that is not one of the known wrappers survives untouched, and so
+        # does the room's own protocol object, which has more than one key
+        self.assertEqual(unwrap_json_text('{"a": 1, "b": 2}'), '{"a": 1, "b": 2}')
+        self.assertEqual(unwrap_json_text('{"action": "reply", "reply": "x"}'),
+                         '{"action": "reply", "reply": "x"}')
+        self.assertEqual(unwrap_json_text("plain prose"), "plain prose")
+
 class TestProviderConfig(unittest.TestCase):
     def test_specs_from_env_with_presets(self):
         specs, skipped = alt_provider_specs({"EXTRA_PROVIDERS": "groq, openrouter", "GROQ_API_KEY": "a",
@@ -291,6 +303,19 @@ class TestProviderConfig(unittest.TestCase):
         self.assertEqual(specs[0]["base_url"], "https://api.groq.com/openai/v1")
         self.assertEqual(specs[0]["models"], ["m1", "m2"])
         self.assertEqual(specs[1]["base_url"], "https://openrouter.ai/api/v1")
+
+    def test_a_room_provider_unwraps_json_wrapped_text_but_a_direct_client_does_not(self):
+        from orchestrator.service import build_client
+        env = {"EXTRA_PROVIDERS": "openrouter", "OPENROUTER_API_KEY": "k",
+               "OPENROUTER_MODELS": "meta/muse-ember-1.1:free", "GEMINI_API_KEY": ""}
+        client = build_client({"model": "auto", "mock_reply": None, "mock_delay": 0.0}, env)
+        entries = getattr(client, "entries", [])
+        self.assertTrue(entries, "expected a chain")
+        made = entries[0]["make"]()
+        self.assertTrue(getattr(made, "unwrap_text", False))
+        from orchestrator.modelclient import OpenAICompatClient
+        direct = OpenAICompatClient(base_url="https://x.example/v1", model="m", api_key="k")
+        self.assertFalse(direct.unwrap_text)
 
     def test_cloudflare_workers_ai_is_reachable_as_an_openai_compatible_provider(self):
         # Cloudflare Workers AI through the room's own gateway Worker: no preset, so

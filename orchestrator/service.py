@@ -383,6 +383,7 @@ def build_pinned_provider_client(ref, environ=None):
     for sp in specs:
         if sp["provider"].lower() == prov.strip().lower() and model.strip():
             return OpenAICompatClient(base_url=sp["base_url"], model=model.strip(), provider=sp["provider"],
+                                      unwrap_text=True,
                                       api_key=sp["key"], key_env=sp["key_env"])
     return None
 
@@ -406,6 +407,7 @@ def build_client(cfg, environ=None):
             for m in sp["models"]:
                 entries.append({"provider": sp["provider"], "model": m,
                                 "make": (lambda sp=sp, m=m: OpenAICompatClient(
+                                    unwrap_text=True,
                                     base_url=sp["base_url"], model=m, provider=sp["provider"],
                                     api_key=sp["key"], key_env=sp["key_env"]))})
         chain = FallbackChain(entries, policy=policy)
