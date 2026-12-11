@@ -52,10 +52,23 @@ jobs:
                  ]}
           json.dump(doc, open(os.path.join(d, "service.json"), "w"), indent=1)
           PY
-          python3 -m orchestrator.submit "اكتب فقرة قصيرة عن أهمية النوم للمذاكرة" \
-            --base-dir "$DIR/data" --requires chatgpt --id probe-chatgpt
-          python3 -m orchestrator.submit "افتح https://example.com وقولي العنوان الرئيسي اللي في الصفحة" \
-            --base-dir "$DIR/data" --requires manus --id probe-manus
+          # The queue takes a task file with the capability it needs; the CLI submit
+          # has no --requires, so the two probe tasks are written the way the front
+          # writes them.
+          python3 - "$DIR" <<'PY'
+          import json, os, sys
+          d = sys.argv[1]
+          inbox = os.path.join(d, "data", "inbox")
+          os.makedirs(inbox, exist_ok=True)
+          tasks = {
+              "probe-chatgpt": ("اكتب فقرة قصيرة عن أهمية النوم للمذاكرة", ["chatgpt"]),
+              "probe-manus": ("افتح https://example.com وقولي العنوان الرئيسي اللي في الصفحة", ["manus"]),
+          }
+          for tid, (prompt, requires) in tasks.items():
+              doc = {"id": tid, "prompt": prompt, "requires": requires, "max_attempts": 2}
+              json.dump(doc, open(os.path.join(inbox, tid + ".json"), "w"), ensure_ascii=False)
+              print("submitted", tid, requires)
+          PY
           timeout 600 python3 -m orchestrator.service "$DIR/service.json" > "$DIR/service.log" 2>&1 || true
           echo "===== results"
           python3 - "$DIR" <<'PY'
