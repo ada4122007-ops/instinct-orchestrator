@@ -1,0 +1,27 @@
+Telegram room - state snapshot crypto, 2026-12-11 04:26 UTC
+
+seal:
+sealed 304 bytes to /tmp/crypto/snap.enc
+
+plaintext marker in ciphertext: 0 occurrences
+files in branch payload:
+/tmp/crypto/snap.enc
+/tmp/crypto/snap.enc.hmac
+
+open:
+opened 304 bytes into /tmp/crypto/restored
+
+content preserved:
+identical
+logs and locks excluded:
+data telegram-state.json
+
+wrong key:
+error: the snapshot failed its MAC: wrong key, or the file was changed
+rc=2
+no key:
+error: TG_STATE_KEY is not set: refusing to touch a state snapshot without a key
+rc=2
+short key:
+error: TG_STATE_KEY is shorter than 32 characters: generate one with 'openssl rand -base64 32'
+rc=2

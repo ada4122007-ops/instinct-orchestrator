@@ -1,0 +1,501 @@
+"""The loop that makes a Telegram room a place to hand over work.
+
+One pass is four steps, and every step is safe to repeat:
+
+1. ``getUpdates`` from the stored offset,
+2. route each update (``protocol.route``) and act on it,
+3. look at every task still pending and post the ones that finished,
+4. save the offset, the pending list and the staged action to one file.
+
+The state file is the whole memory of the front: the offset makes a redelivery a
+no-op, the task ids make a resubmission a no-op, and the pending list is what
+survives a restart. Nothing is kept in a variable that a crash would lose.
+
+The front never answers for an agent. A task's text comes from the queue's own
+result file, and a failure is reported as a failure.
+"""
+import json
+import os
+import re
+import time
+
+from . import protocol, render
+from .queue import QueueError
+
+MAX_PROMPT_CHARS = 100000
+_SAFE = re.compile(r"[^A-Za-z0-9_]")
+
+
+class BridgeError(Exception):
+    pass
+
+
+def task_id_for(chat_id, message_id, handle):
+    """A task id that is unique per message and per agent, and legal for the queue.
+
+    Deriving it from the message is what makes a redelivered update harmless: the
+    second attempt asks for the same id, and the queue refuses a duplicate.
+    """
+    chat = _SAFE.sub("", str(chat_id))
+    msg = _SAFE.sub("", str(message_id))
+    who = _SAFE.sub("", str(handle or "leader"))
+    return "tg_%s_%s_%s" % (chat, msg, who)[:120]
+
+
+class State(object):
+    """Everything the front remembers, in one file, written atomically."""
+
+    def __init__(self, path):
+        self.path = path
+        self.offset = None
+        self.token_fingerprint = None
+        self.handled = []
+        self.pending = {}
+        self.staged = {}
+        self.counters = {"updates": 0, "ignored": 0, "dispatched": 0, "answered": 0,
+                         "failed": 0}
+        self._load()
+
+    def _load(self):
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                doc = json.load(f)
+        except (OSError, ValueError):
+            return
+        if not isinstance(doc, dict):
+            return
+        self.offset = doc.get("offset")
+        self.token_fingerprint = doc.get("token")
+        self.handled = [x for x in (doc.get("handled") or []) if isinstance(x, int)][-200:]
+        pending = doc.get("pending")
+        self.pending = pending if isinstance(pending, dict) else {}
+        staged = doc.get("staged")
+        self.staged = staged if isinstance(staged, dict) else {}
+        counters = doc.get("counters")
+        if isinstance(counters, dict):
+            self.counters.update({k: int(v) for k, v in counters.items()
+                                  if isinstance(v, (int, float))})
+
+    def save(self):
+        doc = {"offset": self.offset, "token": self.token_fingerprint,
+               "handled": self.handled[-200:],
+               "pending": self.pending, "staged": self.staged,
+               "counters": self.counters}
+        directory = os.path.dirname(os.path.abspath(self.path))
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        tmp = "%s.tmp-%d" % (self.path, os.getpid())
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(doc, f, sort_keys=True)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self.path)
+
+    def seen(self, update_id):
+        return update_id in self.handled
+
+    def remember(self, update_id):
+        if isinstance(update_id, int):
+            self.handled.append(update_id)
+            del self.handled[:-200]
+            self.offset = update_id + 1
+
+
+class Bridge(object):
+    def __init__(self, api, queue, roster, leader, state, *, allowed_chats=(),
+                 allowed_users=(), bot_username=None, bot_id=None, addressed_only=True,
+                 poll_timeout=25, max_pending=20, task_timeout=3600.0,
+                 stall_notice=120.0, send_interval=1.0, base_dir=None, secrets=(),
+                 logger=None, clock=time.time, sleeper=time.sleep,
+                 status_fn=None, queue_label=None):
+        if not allowed_chats:
+            raise BridgeError("allowed_chats is empty: this front would answer any room")
+        self.api = api
+        self.queue = queue
+        self.roster = roster
+        self.leader = leader
+        self.state = state
+        self.allowed_chats = {int(c) for c in allowed_chats}
+        self.allowed_users = {int(u) for u in allowed_users}
+        self.bot_username = (bot_username or "").lstrip("@") or None
+        self.bot_id = bot_id
+        self.addressed_only = bool(addressed_only)
+        self.poll_timeout = int(poll_timeout)
+        self.max_pending = int(max_pending)
+        self.task_timeout = float(task_timeout)
+        self.stall_notice = float(stall_notice)
+        self.send_interval = float(send_interval)
+        self.base_dir = base_dir
+        self.secrets = [s for s in (secrets or []) if s]
+        self._logger = logger
+        self.clock = clock
+        self._sleep = sleeper
+        self._status_fn = status_fn
+        self._last_send = {}
+        self.queue_label = queue_label or "queue"
+        self.stopping = False
+        self.guard = None
+
+    # -- small utilities -------------------------------------------------
+    def log(self, event, **fields):
+        if self._logger is None:
+            return
+        try:
+            self._logger(event, fields)
+        except Exception:  # noqa: BLE001 - logging must never stop the loop
+            pass
+
+    def _scrub(self, text):
+        out = str(text)
+        for secret in self.secrets:
+            if secret and secret in out:
+                out = out.replace(secret, "<secret>")
+        return out
+
+    def _say(self, chat_id, text, reply_to=None):
+        text = self._scrub(text)
+        chat_id = int(chat_id)
+        now = self.clock()
+        wait = self.send_interval - (now - self._last_send.get(chat_id, 0.0))
+        if wait > 0:
+            self._sleep(wait)
+        self._last_send[chat_id] = self.clock()
+        try:
+            self.api.send_message(chat_id, text, reply_to_message_id=reply_to)
+            return True
+        except Exception as e:  # noqa: BLE001 - a send failure is recorded, not raised
+            self.log("send_failed", chat_id=chat_id, error=self._scrub(e)[:300])
+            return False
+
+    # -- intake ----------------------------------------------------------
+    def poll_once(self):
+        """One poll, one dispatch pass, one collect pass. Returns updates handled."""
+        updates = self.api.get_updates(offset=self.state.offset,
+                                       timeout=self.poll_timeout)
+        handled = 0
+        for update in updates:
+            if self.stopping:
+                break
+            try:
+                self.handle_update(update)
+                handled += 1
+            except Exception as e:  # noqa: BLE001 - one bad update must not stop the loop
+                self.state.counters["failed"] += 1
+                self.log("update_failed", error=self._scrub(e)[:300],
+                         update_id=(update or {}).get("update_id"))
+        self.collect()
+        try:
+            self.state.save()
+        except OSError as e:
+            self.log("state_save_failed", error=str(e)[:200])
+        return handled
+
+    def handle_update(self, update):
+        incoming = protocol.extract(update, bot_id=self.bot_id,
+                                    bot_username=self.bot_username)
+        if incoming is None:
+            return
+        if incoming.update_id is not None and self.state.seen(incoming.update_id):
+            return
+        if incoming.update_id is not None:
+            self.state.remember(incoming.update_id)
+        self.state.counters["updates"] += 1
+
+        # A room the front was not told to serve is not its room, whatever it says.
+        if incoming.chat_id is None or int(incoming.chat_id) not in self.allowed_chats:
+            self.state.counters["ignored"] += 1
+            self.log("ignored_chat", chat_id=incoming.chat_id)
+            return
+        if self.allowed_users and incoming.user_id not in self.allowed_users:
+            self.state.counters["ignored"] += 1
+            self.log("ignored_user", chat_id=incoming.chat_id, user_id=incoming.user_id)
+            return
+
+        route = protocol.route(incoming, self.roster, self.bot_username,
+                               addressed_only=self.addressed_only)
+        if route.kind == protocol.KIND_IGNORE:
+            self.state.counters["ignored"] += 1
+            self.log("ignored", reason=route.reason, chat_id=incoming.chat_id)
+            return
+        self.log("routed", kind=route.kind, chat_id=incoming.chat_id,
+                 message_id=incoming.message_id, agents=route.agents)
+
+        if route.kind == protocol.KIND_COMMAND:
+            self.command(route)
+        elif route.kind == protocol.KIND_CONFIRM:
+            self.confirm(route)
+        elif route.kind == protocol.KIND_DENY:
+            self.deny(route)
+        elif route.kind == protocol.KIND_AGENT:
+            self.dispatch(route.agents[0], route.text, route.incoming)
+        elif route.kind == protocol.KIND_FANOUT:
+            for handle in route.agents:
+                self.dispatch(handle, route.text, route.incoming)
+        elif route.kind == protocol.KIND_LEADER:
+            self.leader_turn(route)
+
+    # -- the leader's turn -----------------------------------------------
+    def leader_turn(self, route):
+        decision = self.leader.decide(route.text)
+        incoming = route.incoming
+        if decision.action == "reply":
+            self.state.counters["answered"] += 1
+            self._say(incoming.chat_id, decision.reply, incoming.message_id)
+            return
+        if decision.action == "propose_effect":
+            self.state.staged[str(incoming.chat_id)] = {
+                "agent": decision.agent, "prompt": decision.prompt,
+                "effect": decision.effect, "created": self.clock(),
+                "message_id": incoming.message_id,
+            }
+            text = render.render_confirm(self._agent_name(decision.agent),
+                                         decision.effect, decision.prompt)
+            if decision.reply:
+                text = decision.reply + "\n\n" + text
+            self._say(incoming.chat_id, text, incoming.message_id)
+            return
+        # dispatch
+        if decision.note:
+            self._say(incoming.chat_id, render.render_leader_fallback(decision.note),
+                      incoming.message_id)
+        self.dispatch(decision.agent, decision.prompt, incoming)
+
+    def _agent_name(self, handle):
+        agent = self.roster.get(handle)
+        return agent.name if agent else str(handle)
+
+    # -- dispatch --------------------------------------------------------
+    def dispatch(self, handle, text, incoming, effect=None, task_seed=None):
+        agent = self.roster.get(handle)
+        if agent is None:
+            self._say(incoming.chat_id, "مفيش وكيل بالاسم ده. /agents تشوف الفريق.",
+                      incoming.message_id)
+            return None
+        if not agent.enabled:
+            self._say(incoming.chat_id,
+                      "%s مش متوصل دلوقتي (محتاج worker بالقدرة %s)."
+                      % (agent.mention, ", ".join(agent.requires)), incoming.message_id)
+            return None
+        text = (text or "").strip()
+        if not text:
+            self._say(incoming.chat_id, "المهمة فاضية.", incoming.message_id)
+            return None
+        if len(text) > MAX_PROMPT_CHARS:
+            self._say(incoming.chat_id, "المهمة أطول من الحد (%d حرف)." % MAX_PROMPT_CHARS,
+                      incoming.message_id)
+            return None
+        if len(self.state.pending) >= self.max_pending:
+            self._say(incoming.chat_id,
+                      "في %d مهمة شغالة بالفعل. استنى واحدة تخلص أو /queue تشوفها."
+                      % len(self.state.pending), incoming.message_id)
+            return None
+
+        # The id comes from the message that asked for the work, not from the one
+        # that approved it: a second yes after a crash still names the same task.
+        task_id = task_id_for(incoming.chat_id, task_seed or incoming.message_id,
+                              agent.handle)
+        if effect:
+            task_id = task_id + "_fx"
+        prompt = self._compose(agent, text)
+        try:
+            self.queue.submit(task_id, prompt, requires=agent.requires, effect=effect,
+                              max_attempts=agent.max_attempts)
+        except QueueError as e:
+            if e.kind == "duplicate":
+                self._say(incoming.chat_id,
+                          "المهمة دي اتسجلت قبل كده (%s)." % task_id, incoming.message_id)
+                return task_id
+            self.state.counters["failed"] += 1
+            self.log("submit_failed", error=self._scrub(e)[:300], task_id=task_id)
+            self._say(incoming.chat_id, "مقدرتش أسجل المهمة: %s" % self._scrub(e),
+                      incoming.message_id)
+            return None
+        self.state.pending[task_id] = {
+            "chat_id": int(incoming.chat_id), "message_id": incoming.message_id,
+            "agent": agent.handle, "created": self.clock(), "notified": False,
+            "effect": bool(effect),
+        }
+        self.state.counters["dispatched"] += 1
+        self._say(incoming.chat_id,
+                  render.render_ack(agent.name, task_id, text), incoming.message_id)
+        self.log("dispatched", task_id=task_id, agent=agent.handle,
+                 effect=bool(effect), chars=len(text))
+        return task_id
+
+    def _compose(self, agent, text):
+        """The prompt an agent actually receives: its soul, then the task.
+
+        The soul travels with the task so the agent's standing rules survive a
+        restart of the front and are visible in the task file itself.
+        """
+        soul = agent.soul_text(getattr(self.roster, "base_dir", None))
+        if not soul:
+            return text
+        return "%s\n\n---\n\nTASK\n%s" % (soul, text)
+
+    # -- staged actions --------------------------------------------------
+    def confirm(self, route):
+        chat = str(route.incoming.chat_id)
+        staged = self.state.staged.get(chat)
+        if not staged:
+            self._say(route.incoming.chat_id, "مفيش حاجة مستنية تأكيد.", route.incoming.message_id)
+            return
+        self.state.staged.pop(chat, None)
+        self.dispatch(staged.get("agent"), staged.get("prompt"), route.incoming,
+                      effect=staged.get("effect"), task_seed=staged.get("message_id"))
+
+    def deny(self, route):
+        chat = str(route.incoming.chat_id)
+        if self.state.staged.pop(chat, None) is None:
+            self._say(route.incoming.chat_id, "مفيش حاجة مستنية تأكيد.",
+                      route.incoming.message_id)
+            return
+        self._say(route.incoming.chat_id, "تمام، ألغيت. مفيش حاجة اتنفذت.",
+                  route.incoming.message_id)
+
+    # -- commands --------------------------------------------------------
+    def command(self, route):
+        incoming = route.incoming
+        name = route.command
+        if name == "help":
+            self._say(incoming.chat_id, render.render_help(self.roster, self.addressed_only),
+                      incoming.message_id)
+        elif name == "agents":
+            self._say(incoming.chat_id, render.render_agents(self.roster), incoming.message_id)
+        elif name == "id":
+            self._say(incoming.chat_id,
+                      "chat_id: %s\nuser_id: %s" % (incoming.chat_id, incoming.user_id),
+                      incoming.message_id)
+        elif name == "status":
+            self._say(incoming.chat_id, self._status_text(), incoming.message_id)
+        elif name == "queue":
+            self._say(incoming.chat_id, self._queue_text(incoming.chat_id), incoming.message_id)
+        elif name == "result":
+            self._result_command(route)
+        elif name == "cancel":
+            self._cancel_command(route)
+        elif name == "task_no_text":
+            self._say(incoming.chat_id, "اكتب المهمة بعد الأمر: /task @gemini ...",
+                      incoming.message_id)
+        elif name == "version":
+            self._say(incoming.chat_id, "instinct-orchestrator telegram front", incoming.message_id)
+        else:
+            self._say(incoming.chat_id, "أمر مش معروف: /%s" % name, incoming.message_id)
+
+    def _status_text(self):
+        if self._status_fn is None:
+            return "الخدمة مش مربوطة بالواجهة."
+        try:
+            return render.render_status(self._status_fn())
+        except Exception as e:  # noqa: BLE001 - a status read failure is a message
+            return "مقدرتش أقرا الحالة: %s" % self._scrub(e)
+
+    def _queue_text(self, chat_id):
+        mine = [(tid, p) for tid, p in self.state.pending.items()
+                if int(p.get("chat_id")) == int(chat_id)]
+        if not mine:
+            return "مفيش مهام شغالة عندك."
+        lines = ["%s · @%s · %s" % (tid, p.get("agent"), p.get("state", "شغالة"))
+                 for tid, p in sorted(mine)]
+        return "\n".join(lines)
+
+    def _result_command(self, route):
+        task_id = (route.args or "").split()[0] if (route.args or "").strip() else ""
+        if not task_id:
+            self._say(route.incoming.chat_id, "استخدم: /result <id>", route.incoming.message_id)
+            return
+        doc = self.queue.result(task_id)
+        if doc is None:
+            status = self.queue.status(task_id)
+            if status.get("state") == "rejected":
+                self._say(route.incoming.chat_id,
+                          render.render_rejected("?", task_id, status.get("reason")),
+                          route.incoming.message_id)
+            else:
+                self._say(route.incoming.chat_id, "مفيش نتيجة لـ %s (الحالة: %s)"
+                          % (task_id, status.get("state")), route.incoming.message_id)
+            return
+        agent = self._agent_name((self.state.pending.get(task_id) or {}).get("agent", "?"))
+        self._say(route.incoming.chat_id, render.render_result(agent, task_id, doc),
+                  route.incoming.message_id)
+
+    def _cancel_command(self, route):
+        task_id = (route.args or "").split()[0] if (route.args or "").strip() else ""
+        if not task_id:
+            self._say(route.incoming.chat_id, "استخدم: /cancel <id>", route.incoming.message_id)
+            return
+        if not getattr(self.queue, "can_cancel", lambda: False)():
+            self._say(route.incoming.chat_id,
+                      "الإلغاء محتاج الواجهة HTTP تكون شغالة (http.enabled). "
+                      "بالطابور العادي مفيش إلغاء.", route.incoming.message_id)
+            return
+        ok = self.queue.cancel(task_id)
+        self._say(route.incoming.chat_id, "اتلغت %s" % task_id if ok
+                  else "مقدرتش ألغي %s" % task_id, route.incoming.message_id)
+
+    # -- results ---------------------------------------------------------
+    def collect(self):
+        """Post every task that reached a terminal state, and notice a stuck one."""
+        if not self.state.pending:
+            return 0
+        now = self.clock()
+        done = 0
+        for task_id in list(self.state.pending):
+            entry = self.state.pending[task_id]
+            try:
+                status = self.queue.status(task_id)
+            except Exception as e:  # noqa: BLE001 - a read failure is retried next pass
+                self.log("status_failed", task_id=task_id, error=self._scrub(e)[:200])
+                continue
+            agent = self._agent_name(entry.get("agent"))
+            if status.get("state") == "rejected":
+                self._say(entry["chat_id"], render.render_rejected(agent, task_id,
+                                                                  status.get("reason") or ""),
+                          entry.get("message_id"))
+                self.state.pending.pop(task_id, None)
+                done += 1
+                continue
+            if status.get("terminal"):
+                doc = status.get("result") or self.queue.result(task_id) or {}
+                self._say(entry["chat_id"], render.render_result(agent, task_id, doc),
+                          entry.get("message_id"))
+                self.state.pending.pop(task_id, None)
+                done += 1
+                self.state.counters["answered"] += 1
+                self.log("answered", task_id=task_id, status=doc.get("status"))
+                continue
+            age = now - float(entry.get("created") or now)
+            if age > self.task_timeout:
+                self._say(entry["chat_id"], render.render_timeout(agent, task_id, age),
+                          entry.get("message_id"))
+                self.state.pending.pop(task_id, None)
+                done += 1
+                continue
+            if age > self.stall_notice and not entry.get("notified"):
+                entry["notified"] = True
+                self._say(entry["chat_id"], render.render_stall(agent, task_id),
+                          entry.get("message_id"))
+        return done
+
+    # -- lifecycle -------------------------------------------------------
+    def run(self):
+        """Poll until stopped. Every pass saves state, so a kill loses one pass."""
+        self.log("started", chat_ids=sorted(self.allowed_chats),
+                 addressed_only=self.addressed_only)
+        while not self.stopping:
+            try:
+                self.poll_once()
+            except Exception as e:  # noqa: BLE001 - the loop outlives one failure
+                self.state.counters["failed"] += 1
+                self.log("poll_failed", error=self._scrub(e)[:300])
+                self._sleep(3.0)
+        try:
+            self.state.save()
+        except OSError:
+            pass
+        self.log("stopped")
+
+    def stop(self):
+        self.stopping = True
+        if self.guard is not None:
+            self.guard.release()

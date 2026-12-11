@@ -11,6 +11,7 @@ It has four layers, each usable on its own:
 | orchestrator | dispatch, retries by failure class, verification engine, scheduler | `orchestrator/` |
 | service | inbox directory, config, heartbeats, redaction, effects gate, supervisor | `orchestrator/service.py`, `deploy/` |
 | pipeline | planner -> steps -> reviewer, every role call verified | `orchestrator/pipeline.py` |
+| telegram room | a leader plus specialist agents, addressed by `@handle` | `orchestrator/telegram/`, `agents/` |
 
 Workers are either in-process model workers (Gemini, or any OpenAI-compatible provider)
 or out-of-process programs spoken to over a signed JSON spec (`orchestrator/workerlib.py`).
@@ -23,6 +24,8 @@ step through a Mission Control fleet router.
     sh deploy/install.sh --prefix ~/orchestrator # install, start, verify heartbeat
     python3 -m orchestrator.submit "What is 2+2?" --config ~/orchestrator/config.json
     python3 -m orchestrator.status --config ~/orchestrator/config.json
+
+The Telegram room, its roster, its config and how to switch it on: `docs/telegram-front.md`.
 
 Deployment, config fields, failure kinds and recovery: `DEPLOY.md`.
 HTTP front (submit, status, result, cancel): `orchestrator/http_api.py`.

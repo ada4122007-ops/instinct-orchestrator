@@ -1,0 +1,14 @@
+Telegram room - test run, 2026-12-11 04:26 UTC
+python3 -m unittest tests.test_telegram_* (module per process)
+
+protocol   Ran 35 tests in 0.004s OK
+roster     Ran 16 tests in 0.003s OK
+api        Ran 23 tests in 0.002s OK
+queue      Ran 16 tests in 0.005s OK
+leader     Ran 21 tests in 0.001s OK
+bridge     Ran 45 tests in 0.038s OK
+config     Ran 16 tests in 0.005s OK
+guard      Ran 17 tests in 0.009s OK
+workflow   Ran 12 tests in 0.001s OK
+
+total: 201 tests, all OK

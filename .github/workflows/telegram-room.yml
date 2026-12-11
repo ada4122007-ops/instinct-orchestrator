@@ -1,0 +1,191 @@
+name: telegram-room
+# The Telegram room, run as a scheduled window instead of a server.
+#
+# Why this and not a host: it is free without a card on a public repository, and the
+# same pattern already runs the service here (.github/workflows/orchestrator-scheduled.yml).
+# The cost is latency at the edges of a window, stated plainly in docs/telegram-front.md:
+# inside a window the room answers in seconds, between windows the messages wait on
+# Telegram's side and are taken, in order, by the next run.
+#
+# State lives on the telegram-state branch: the queue database, the inbox, the results
+# and the front's own state file (offset, pending, staged). Nothing depends on the
+# runner keeping anything.
+on:
+  schedule:
+    # Every 30 minutes, for a 25-minute window. Adjust both together: the window must
+    # be shorter than the gap or two runs would overlap.
+    - cron: "5,35 * * * *"
+  workflow_dispatch:
+    inputs:
+      budget_seconds:
+        description: "How long this run polls (default 1500)"
+        required: false
+        default: "1500"
+permissions:
+  contents: write
+concurrency:
+  group: telegram-room
+  cancel-in-progress: false    # never two pollers on one bot token
+jobs:
+  room:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      STATE_BRANCH: telegram-state
+      # Optional: keep the state in a private repository instead of a branch here.
+      # The workflow still runs in this (public) repository, so the minutes stay free;
+      # only the state moves, which is what makes the room's own words private.
+      STATE_REPO: ${{ vars.TG_STATE_REPO }}
+      STATE_TOKEN: ${{ secrets.TG_STATE_TOKEN }}
+      # The snapshot is sealed with this before it lands on a branch anyone can read.
+      # Generate once with: openssl rand -base64 32
+      TG_STATE_KEY: ${{ secrets.TG_STATE_KEY }}
+      BUDGET_SECONDS: ${{ github.event.inputs.budget_seconds || '1500' }}
+      TG_ALLOWED_CHATS: ${{ vars.TG_ALLOWED_CHATS }}
+      TG_ALLOWED_USERS: ${{ vars.TG_ALLOWED_USERS }}
+      TG_TOKEN_ENV: TELEGRAM_ROOM_BOT_TOKEN
+      TELEGRAM_ROOM_BOT_TOKEN: ${{ secrets.TELEGRAM_ROOM_BOT_TOKEN }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the room is configured
+        run: |
+          set -eu
+          if [ -z "${TELEGRAM_ROOM_BOT_TOKEN:-}" ]; then
+            echo "::error::TELEGRAM_ROOM_BOT_TOKEN is not set. Create a bot for the room in @BotFather and add the token under Settings > Secrets and variables > Actions. Do not reuse the group bridge's token: one token has one poller."
+            exit 1
+          fi
+          if [ -z "${TG_ALLOWED_CHATS:-}" ]; then
+            echo "::error::TG_ALLOWED_CHATS is not set (Settings > Secrets and variables > Actions > Variables). It is the room id, for example -1005706228906."
+            exit 1
+          fi
+          if [ -z "${GEMINI_API_KEY:-}" ] && [ -z "${GROQ_API_KEY:-}" ] && [ -z "${OPENROUTER_API_KEY:-}" ]; then
+            echo "::warning::no model key: the room will answer with the mock model. Add GEMINI_API_KEY to make it real."
+          fi
+          # A public branch gets ciphertext or nothing: never plaintext because a key was forgotten.
+          if [ -z "${STATE_REPO:-}" ] && [ -z "${TG_STATE_KEY:-}" ]; then
+            echo "::error::TG_STATE_KEY is not set. The state branch is in a public repository, so the snapshot must be sealed. Generate a key with 'openssl rand -base64 32' and add it under Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+          if [ -n "${TG_STATE_KEY:-}" ] && [ ${#TG_STATE_KEY} -lt 32 ]; then
+            echo "::error::TG_STATE_KEY is shorter than 32 characters."
+            exit 1
+          fi
+          python3 --version
+
+      - name: Restore state
+        run: |
+          set -eu
+          STATE_DIR="$RUNNER_TEMP/telegram-state"
+          echo "STATE_DIR=$STATE_DIR" >> "$GITHUB_ENV"
+          if [ -n "${STATE_REPO:-}" ]; then
+            if [ -z "${STATE_TOKEN:-}" ]; then
+              echo "::error::TG_STATE_REPO is set but TG_STATE_TOKEN is not"
+              exit 1
+            fi
+            if git clone --depth 1 "https://x-access-token:${STATE_TOKEN}@github.com/${STATE_REPO}.git" "$STATE_DIR" 2>/dev/null; then
+              echo "restored $(du -sh "$STATE_DIR" | cut -f1) of state from $STATE_REPO"
+            else
+              echo "::notice::$STATE_REPO is empty or new: starting from empty state"
+              mkdir -p "$STATE_DIR"
+              git -C "$STATE_DIR" init -q
+              git -C "$STATE_DIR" remote add origin "https://x-access-token:${STATE_TOKEN}@github.com/${STATE_REPO}.git"
+              git -C "$STATE_DIR" checkout -q -b main
+            fi
+            echo "STATE_MODE=repo" >> "$GITHUB_ENV"
+          else
+            echo "STATE_MODE=branch" >> "$GITHUB_ENV"
+            mkdir -p "$STATE_DIR"
+            SEALED="$RUNNER_TEMP/sealed"
+            mkdir -p "$SEALED"
+            echo "SEALED=$SEALED" >> "$GITHUB_ENV"
+            if git fetch --depth 1 origin "refs/heads/$STATE_BRANCH:refs/remotes/origin/$STATE_BRANCH" 2>/dev/null; then
+              git show "origin/$STATE_BRANCH:state.tar.gz.enc" > "$SEALED/state.tar.gz.enc" 2>/dev/null || true
+              git show "origin/$STATE_BRANCH:state.tar.gz.enc.hmac" > "$SEALED/state.tar.gz.enc.hmac" 2>/dev/null || true
+              if [ ! -s "$SEALED/state.tar.gz.enc" ]; then
+                echo "::error::$STATE_BRANCH exists but carries no sealed snapshot. Refusing to guess: a branch with plaintext state is not read, and nothing is overwritten. Inspect the branch, or start a new one."
+                exit 1
+              fi
+              sh scripts/telegram_state_crypto.sh open "$SEALED/state.tar.gz.enc" "$STATE_DIR"
+              echo "restored $(du -sh "$STATE_DIR" | cut -f1) of sealed state from $STATE_BRANCH"
+            else
+              echo "::notice::no $STATE_BRANCH branch yet: this run starts from empty state"
+            fi
+          fi
+
+      - name: Run the room for the window
+        run: |
+          set -o pipefail
+          sh scripts/telegram_room_run.sh
+
+      - name: Check no secret reached the log
+        if: always()
+        run: |
+          rc=0
+          for name in TELEGRAM_ROOM_BOT_TOKEN GEMINI_API_KEY GROQ_API_KEY OPENROUTER_API_KEY; do
+            value=$(printenv "$name" || true)
+            if [ -n "$value" ]; then
+              for f in "$STATE_DIR/room.log" "$STATE_DIR/telegram.log"; do
+                if [ -f "$f" ] && grep -qF -- "$value" "$f"; then
+                  echo "::error::$name appears in $(basename "$f")"
+                  rc=1
+                fi
+              done
+            fi
+          done
+          [ "$rc" = "0" ] && echo "no secret in the logs"
+          exit "$rc"
+
+      - name: Save state
+        if: always()
+        run: |
+          set -eu
+          if [ ! -d "$STATE_DIR" ]; then
+            echo "::warning::no state directory to save"
+            exit 0
+          fi
+          if [ "${STATE_MODE:-branch}" = "repo" ]; then
+            cd "$STATE_DIR"
+            # never keep a token, a log of a token, or the lock in the state
+            rm -f ./*.lock ./*.tmp-* 2>/dev/null || true
+            git config user.name "orchestrator-bot"
+            git config user.email "orchestrator-bot@users.noreply.github.com"
+            git add -A
+            if git diff --cached --quiet; then
+              echo "no change to save"
+              exit 0
+            fi
+            git commit -q -m "room state: $(date -u '+%Y-%m-%dT%H:%M:%SZ') (run ${GITHUB_RUN_ID})"
+            git push -q origin HEAD:main
+            echo "saved state to $STATE_REPO"
+            exit 0
+          fi
+          # Seal into a staging directory and commit that, so the plaintext state never
+          # enters a git object in this repository.
+          sh scripts/telegram_state_crypto.sh seal "$STATE_DIR" "$SEALED/state.tar.gz.enc"
+          export GIT_INDEX_FILE="$RUNNER_TEMP/state.index"
+          export GIT_AUTHOR_NAME="orchestrator-bot"
+          export GIT_AUTHOR_EMAIL="orchestrator-bot@users.noreply.github.com"
+          export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME"
+          export GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+          git --work-tree="$SEALED" add -A
+          tree=$(git write-tree)
+          stamp=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+          commit=$(git commit-tree "$tree" -m "room state: ${stamp} (run ${GITHUB_RUN_ID})")
+          git push --force origin "$commit:refs/heads/$STATE_BRANCH"
+          echo "saved state ${commit} to $STATE_BRANCH"
+
+      - name: Keep the log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: telegram-room-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/telegram-state/room.log
+            ${{ runner.temp }}/telegram-state/telegram.log
+            ${{ runner.temp }}/telegram-state/data/results
+          if-no-files-found: warn
+          retention-days: 14
