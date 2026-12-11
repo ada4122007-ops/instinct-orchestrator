@@ -42,10 +42,10 @@ jobs:
       TG_TOKEN_ENV: TELEGRAM_ROOM_BOT_TOKEN
       TELEGRAM_ROOM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_GEMINI }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-      GEMINI_MODELS: "gemini-3.5-flash,gemini-3.1-flash-lite"
+      GEMINI_MODELS: "gemini-3.5-flash-lite,gemini-3.5-flash,gemini-3-flash-preview"
       GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
       OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-      EXTRA_PROVIDERS: cloudflare,openrouter
+      EXTRA_PROVIDERS: openrouter,cloudflare
       CLOUDFLARE_BASE_URL: https://ai-gateway.ada4122007.workers.dev/v1
       CLOUDFLARE_API_KEY: ${{ secrets.CLOUDFLARE_AI_TOKEN }}
       CLOUDFLARE_MODELS: "@cf/openai/gpt-oss-120b,@cf/zai-org/glm-4.7-flash"
@@ -140,10 +140,10 @@ jobs:
       TG_TOKEN_ENV: TELEGRAM_ROOM_BOT_TOKEN
       TELEGRAM_ROOM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_PERPLEXITY }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-      GEMINI_MODELS: "gemini-3.5-flash,gemini-3.1-flash-lite"
+      GEMINI_MODELS: "gemini-3.5-flash-lite,gemini-3.5-flash,gemini-3-flash-preview"
       GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
       OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-      EXTRA_PROVIDERS: cloudflare,openrouter
+      EXTRA_PROVIDERS: openrouter,cloudflare
       CLOUDFLARE_BASE_URL: https://ai-gateway.ada4122007.workers.dev/v1
       CLOUDFLARE_API_KEY: ${{ secrets.CLOUDFLARE_AI_TOKEN }}
       CLOUDFLARE_MODELS: "@cf/openai/gpt-oss-120b,@cf/zai-org/glm-4.7-flash"
@@ -238,10 +238,10 @@ jobs:
       TG_TOKEN_ENV: TELEGRAM_ROOM_BOT_TOKEN
       TELEGRAM_ROOM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_CHATGPT }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-      GEMINI_MODELS: "gemini-3.5-flash,gemini-3.1-flash-lite"
+      GEMINI_MODELS: "gemini-3.5-flash-lite,gemini-3.5-flash,gemini-3-flash-preview"
       GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
       OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-      EXTRA_PROVIDERS: cloudflare,openrouter
+      EXTRA_PROVIDERS: openrouter,cloudflare
       CLOUDFLARE_BASE_URL: https://ai-gateway.ada4122007.workers.dev/v1
       CLOUDFLARE_API_KEY: ${{ secrets.CLOUDFLARE_AI_TOKEN }}
       CLOUDFLARE_MODELS: "@cf/openai/gpt-oss-120b,@cf/zai-org/glm-4.7-flash"
@@ -336,10 +336,10 @@ jobs:
       TG_TOKEN_ENV: TELEGRAM_ROOM_BOT_TOKEN
       TELEGRAM_ROOM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_OPENCODE }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-      GEMINI_MODELS: "gemini-3.5-flash,gemini-3.1-flash-lite"
+      GEMINI_MODELS: "gemini-3.5-flash-lite,gemini-3.5-flash,gemini-3-flash-preview"
       GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
       OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-      EXTRA_PROVIDERS: cloudflare,openrouter
+      EXTRA_PROVIDERS: openrouter,cloudflare
       CLOUDFLARE_BASE_URL: https://ai-gateway.ada4122007.workers.dev/v1
       CLOUDFLARE_API_KEY: ${{ secrets.CLOUDFLARE_AI_TOKEN }}
       CLOUDFLARE_MODELS: "@cf/openai/gpt-oss-120b,@cf/zai-org/glm-4.7-flash"
@@ -434,10 +434,10 @@ jobs:
       TG_TOKEN_ENV: TELEGRAM_ROOM_BOT_TOKEN
       TELEGRAM_ROOM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_MANUS }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-      GEMINI_MODELS: "gemini-3.5-flash,gemini-3.1-flash-lite"
+      GEMINI_MODELS: "gemini-3.5-flash-lite,gemini-3.5-flash,gemini-3-flash-preview"
       GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
       OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-      EXTRA_PROVIDERS: cloudflare,openrouter
+      EXTRA_PROVIDERS: openrouter,cloudflare
       CLOUDFLARE_BASE_URL: https://ai-gateway.ada4122007.workers.dev/v1
       CLOUDFLARE_API_KEY: ${{ secrets.CLOUDFLARE_AI_TOKEN }}
       CLOUDFLARE_MODELS: "@cf/openai/gpt-oss-120b,@cf/zai-org/glm-4.7-flash"
@@ -533,10 +533,10 @@ jobs:
       TG_TOKEN_ENV: TELEGRAM_ROOM_BOT_TOKEN
       TELEGRAM_ROOM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_LEADER }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-      GEMINI_MODELS: "gemini-3.5-flash,gemini-3.1-flash-lite"
+      GEMINI_MODELS: "gemini-3.5-flash-lite,gemini-3.5-flash,gemini-3-flash-preview"
       GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
       OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-      EXTRA_PROVIDERS: cloudflare,openrouter
+      EXTRA_PROVIDERS: openrouter,cloudflare
       CLOUDFLARE_BASE_URL: https://ai-gateway.ada4122007.workers.dev/v1
       CLOUDFLARE_API_KEY: ${{ secrets.CLOUDFLARE_AI_TOKEN }}
       CLOUDFLARE_MODELS: "@cf/openai/gpt-oss-120b,@cf/zai-org/glm-4.7-flash"

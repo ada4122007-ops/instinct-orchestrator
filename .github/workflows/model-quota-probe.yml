@@ -24,7 +24,11 @@ jobs:
 
           PROMPT = "اكتب كلمة تمام وبس"
 
+          UA = {"User-Agent": "p2-orchestrator/1.0"}   # the same one the clients send
+
           def post(url, headers, body):
+              headers = dict(headers)
+              headers.update(UA)
               req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers)
               try:
                   with urllib.request.urlopen(req, timeout=60) as r:
