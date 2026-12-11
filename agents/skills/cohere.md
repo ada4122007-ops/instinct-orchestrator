@@ -22,5 +22,5 @@ retryable). `EXTRA_PROVIDERS=cohere` plus `COHERE_API_KEY` puts it in the model
 chain with no other change; `tests/test_stage9.py::TestCohereClient` holds the
 parsing, the error mapping and the chain wiring offline.
 
-What is missing is only the key: without it every call fails as
+State `needs_key`: what is missing is only the key. Without it every call fails as
 `ModelAuthError` before any network use, which is the honest state.
