@@ -34,7 +34,8 @@ import os
 import re
 
 EXECUTIONS = ("api", "browser", "cli", "none")
-STATUSES = ("ready", "needs_key", "needs_connection", "needs_owner_action",
+STATUSES = (
+    "needs_payment","ready", "needs_key", "needs_connection", "needs_owner_action",
             "owner_only")
 REQUIRED = ("id", "name", "what", "use_when", "needs_from_user", "execution", "status")
 
