@@ -119,13 +119,14 @@ class DispatchTests(Base):
         self.assertTrue(any(i.endswith("_gemini") for i in ids))
         self.assertTrue(any(i.endswith("_perplexity") for i in ids))
 
-    def test_an_agent_with_no_worker_is_named_and_nothing_is_queued(self):
-        # Manus is in the roster (enabled) but no worker serves "manus": the room
-        # must say so instead of queueing work nobody will pick up.
+    def test_a_served_agent_gets_the_task_queued(self):
+        # Manus is served now (the read-only web agent), so the room queues the work
+        # instead of saying nothing can run it.
         self.make()
         self.say("@manus اعمل كل حاجة")
-        self.assertEqual(self.queue.tasks, {})
-        self.assertIn("مفيش worker", self.api.last()["text"])
+        task_id, task = self.queue.last_task()
+        self.assertTrue(task_id.endswith("_manus"))
+        self.assertIn("اعمل كل حاجة", task["prompt"])
 
     def test_the_same_message_delivered_twice_is_one_task(self):
         self.make()

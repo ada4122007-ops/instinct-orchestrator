@@ -54,8 +54,20 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(d.agent, "gemini")
 
     def test_an_agent_without_a_worker_is_refused(self):
+        # Every listed agent has a worker now, so this uses a roster with one that does
+        # not: the rule still holds, and it is the rule that matters.
+        import tempfile
+        doc = json.load(open(tg_support.TEAM))
+        doc["agents"].append({"handle": "ghost", "name": "Ghost", "requires": ["ghost"],
+                              "enabled": True, "served": False})
+        d = tempfile.mkdtemp()
+        path = os.path.join(d, "team.json")
+        json.dump(doc, open(path, "w"))
+        roster = load_roster(path)
         with self.assertRaises(leader_mod.LeaderError):
-            self.parse(json.dumps({"action": "dispatch", "agent": "manus", "prompt": "x"}))
+            leader_mod.parse_decision(
+                json.dumps({"action": "dispatch", "agent": "ghost", "prompt": "x"}),
+                roster, "gemini")
 
     def test_a_dispatch_without_a_prompt_is_refused(self):
         with self.assertRaises(leader_mod.LeaderError):
@@ -115,9 +127,9 @@ class LeaderTests(unittest.TestCase):
         prompt = calls[0]
         self.assertIn("leader", prompt.lower())
         self.assertIn("@gemini", prompt)
-        # manus is offered only with the plain truth that nothing serves it yet
-        self.assertIn("@manus", prompt)
-        self.assertIn("مش متوصل", prompt)
+        # every listed agent is in the prompt, served or not
+        for handle in ("@gemini", "@chatgpt", "@perplexity", "@manus", "@opencode"):
+            self.assertIn(handle, prompt)
 
     def test_a_model_that_raises_falls_back_and_reports_it(self):
         def generate(prompt):

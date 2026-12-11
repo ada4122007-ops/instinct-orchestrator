@@ -1,80 +1,79 @@
 {
-  "version": 1,
-  "leader": {
-    "handle": "leader",
-    "name": "القائد",
-    "description": "يستقبل أي رسالة من غير @ ويقرر: يرد، ولا يوزّع المهمة على وكيل",
-    "soul": "souls/leader.md",
-    "requires": [
-      "llm"
-    ]
-  },
-  "agents": [
-    {
-      "handle": "gemini",
-      "name": "Gemini",
-      "description": "شرح وتحليل وكتابة: مذاكرة، تلخيص، إجابات، محتوى عربي وإنجليزي",
-      "soul": "souls/gemini.md",
-      "requires": [
-        "llm"
-      ],
-      "aliases": [
-        "جيميناي",
-        "gem"
-      ],
-      "max_attempts": 3
-    },
-    {
-      "handle": "chatgpt",
-      "name": "ChatGPT",
-      "description": "مهام كتابة طويلة وتخطيط، عن طريق جلسة المتصفح بتاعته",
-      "soul": "souls/chatgpt.md",
-      "requires": [
-        "chatgpt"
-      ],
-      "aliases": [
-        "شات",
-        "gpt"
-      ],
-      "max_attempts": 1,
-      "served": false
-    },
-    {
-      "handle": "perplexity",
-      "name": "Perplexity",
-      "description": "بحث بمصادر: يجيب الروابط والاقتباس، ومش بيخمّن",
-      "soul": "souls/perplexity.md",
-      "requires": [
-        "llm"
-      ],
-      "aliases": [
-        "perplexity",
-        "research",
-        "researcher",
-        "بحث"
-      ]
-    },
-    {
-      "handle": "manus",
-      "name": "Manus",
-      "description": "تنفيذ مهام طويلة على الويب (لسه مش متوصل)",
-      "soul": "souls/manus.md",
-      "requires": [
-        "manus"
-      ],
-      "enabled": true,
-      "served": false
-    },
-    {
-      "handle": "opencode",
-      "name": "opencode",
-      "description": "شغل كود على المستودعات: بيشتغل بـopencode على نسخة الشغل",
-      "soul": "souls/opencode.md",
-      "requires": [
-        "opencode"
-      ],
-      "enabled": true,
-      "served": true
-    }
+ "version": 1,
+ "leader": {
+  "handle": "leader",
+  "name": "القائد",
+  "description": "يستقبل أي رسالة من غير @ ويقرر: يرد، ولا يوزّع المهمة على وكيل",
+  "soul": "souls/leader.md",
+  "requires": [
+   "llm"
   ]
+ },
+ "agents": [
+  {
+   "handle": "gemini",
+   "name": "Gemini",
+   "description": "شرح وتحليل وكتابة: مذاكرة، تلخيص، إجابات، محتوى عربي وإنجليزي",
+   "soul": "souls/gemini.md",
+   "requires": [
+    "llm"
+   ],
+   "aliases": [
+    "جيميناي",
+    "gem"
+   ],
+   "max_attempts": 3
+  },
+  {
+   "handle": "chatgpt",
+   "name": "ChatGPT",
+   "description": "كتابة طويلة وتخطيط، بيشتغل بموديل OpenAI مفتوح (gpt-oss-120b) على Cloudflare",
+   "soul": "souls/chatgpt.md",
+   "requires": [
+    "chatgpt"
+   ],
+   "aliases": [
+    "شات",
+    "gpt"
+   ],
+   "max_attempts": 2
+  },
+  {
+   "handle": "perplexity",
+   "name": "Perplexity",
+   "description": "بحث بمصادر: يجيب الروابط والاقتباس، ومش بيخمّن",
+   "soul": "souls/perplexity.md",
+   "requires": [
+    "llm"
+   ],
+   "aliases": [
+    "perplexity",
+    "research",
+    "researcher",
+    "بحث"
+   ]
+  },
+  {
+   "handle": "manus",
+   "name": "Manus",
+   "description": "تنفيذ مهام ويب للقراءة فقط: يفتح الصفحات ويقراها ويرجع النتيجة، من غير تسجيل دخول ولا دفع ولا نشر",
+   "soul": "souls/manus.md",
+   "requires": [
+    "manus"
+   ],
+   "enabled": true,
+   "max_attempts": 2
+  },
+  {
+   "handle": "opencode",
+   "name": "opencode",
+   "description": "شغل كود على المستودعات: بيشتغل بـopencode على نسخة الشغل",
+   "soul": "souls/opencode.md",
+   "requires": [
+    "opencode"
+   ],
+   "enabled": true,
+   "served": true
+  }
+ ]
 }

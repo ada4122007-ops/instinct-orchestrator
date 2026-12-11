@@ -31,20 +31,15 @@ class TeamFileTests(unittest.TestCase):
         self.assertEqual(team.get("gemini").requires, ["llm"])
         self.assertEqual(team.get("chatgpt").requires, ["chatgpt"])
 
-    def test_an_agent_without_a_worker_is_marked_unavailable(self):
-        # Listed in the room (the owner asked for them), but nothing serves their
-        # capability, so they are flagged rather than presented as working.
+    def test_every_listed_agent_has_a_worker(self):
+        # All five are served: gemini and perplexity by the model worker, chatgpt by
+        # an open OpenAI model on Cloudflare, manus by the read-only web agent, and
+        # opencode by the opencode CLI.
         team = roster_mod.load(tg_support.TEAM)
-        self.assertTrue(team.get("manus").enabled)
-        self.assertFalse(team.get("manus").served)
-        self.assertTrue(team.get("opencode").enabled)
-        # opencode has a worker now (examples/cli_worker.py with the opencode CLI),
-        # so it is served; Manus still is not.
-        self.assertTrue(team.get("opencode").served)
-        self.assertTrue(team.get("gemini").enabled)
-        self.assertTrue(team.get("gemini").served)
-        # ChatGPT has a bot of its own but no worker behind it yet: it must say so.
-        self.assertFalse(team.get("chatgpt").served)
+        for handle in ("gemini", "perplexity", "chatgpt", "manus", "opencode"):
+            agent = team.get(handle)
+            self.assertTrue(agent.enabled, handle)
+            self.assertTrue(agent.served, handle)
 
     def test_the_soul_is_read_from_disk(self):
         team = roster_mod.load(tg_support.TEAM)
@@ -58,14 +53,26 @@ class TeamFileTests(unittest.TestCase):
         agent.soul = os.path.join(team.base_dir, "agents", "souls", "nope.md")
         self.assertEqual(agent.soul_text(team.base_dir), "")
 
-    def test_describe_names_every_agent_and_flags_the_absent_ones(self):
+    def test_describe_names_every_agent(self):
         team = roster_mod.load(tg_support.TEAM)
         text = team.describe()
         for handle in ("leader", "gemini", "chatgpt", "perplexity", "manus"):
             self.assertIn("@" + handle, text)
+
+    def test_describe_flags_an_agent_nobody_serves(self):
+        # The flag still exists for a roster that carries one: it names the missing
+        # capability instead of presenting the agent as working.
+        import json as _json
+        import tempfile
+        doc = _json.load(open(tg_support.TEAM))
+        doc["agents"].append({"handle": "ghost", "name": "Ghost", "requires": ["ghost"],
+                              "enabled": True, "served": False})
+        d = tempfile.mkdtemp()
+        path = os.path.join(d, "team.json")
+        _json.dump(doc, open(path, "w"))
+        text = roster_mod.load(path).describe()
         self.assertIn("مش متوصل", text)
-        # an agent nobody serves is flagged, with the capability it needs
-        self.assertIn("مفيش worker للقدرة manus", text)
+        self.assertIn("مفيش worker للقدرة ghost", text)
 
 
 class ValidationTests(unittest.TestCase):

@@ -94,14 +94,33 @@ doc = {"base_dir": os.path.join(state, "data"), "model": "auto", "workers": 1,
 # opencode runs as a CLI worker on the same checkout, with the model key the room
 # already has. Only registered when the binary is on PATH, so a session without it
 # says "no worker for opencode" instead of queueing work that cannot run.
+# Two capabilities with no bot of their own, served by a worker on the same keys:
+# chatgpt by an open OpenAI model on Cloudflare, manus by the read-only web agent.
+MODEL_ENV = ["PATH", "HOME", "TMPDIR", "GEMINI_API_KEY", "GEMINI_MODELS",
+             "EXTRA_PROVIDERS", "CLOUDFLARE_BASE_URL", "CLOUDFLARE_API_KEY",
+             "CLOUDFLARE_MODELS", "OPENROUTER_API_KEY", "OPENROUTER_MODELS",
+             "MODEL_USAGE_LOG"]
+doc.setdefault("extra_workers", []).append({
+    "id": "chatgpt", "capabilities": ["chatgpt"],
+    "command": ["python3", "examples/cli_worker.py", "--",
+                "python3", "scripts/model_task.py",
+                "cloudflare/@cf/openai/gpt-oss-120b", "{prompt}"],
+    "env_allow": MODEL_ENV, "timeout": 300,
+})
+doc["extra_workers"].append({
+    "id": "manus", "capabilities": ["manus"],
+    "command": ["python3", "examples/cli_worker.py", "--",
+                "python3", "scripts/web_task.py", "{prompt}"],
+    "env_allow": MODEL_ENV, "timeout": 600,
+})
 if shutil.which("opencode"):
-    doc["extra_workers"] = [{
+    doc.setdefault("extra_workers", []).append({
         "id": "opencode", "capabilities": ["opencode"],
         "command": ["python3", "examples/cli_worker.py", "--",
                     "sh", "scripts/opencode_task.sh", "{prompt}"],
         "env_allow": ["PATH", "HOME", "TMPDIR", "GEMINI_API_KEY", "OPENROUTER_API_KEY"],
         "timeout": 600,
-    }]
+    })
 with open(os.path.join(state, "service.json"), "w", encoding="utf-8") as f:
     json.dump(doc, f, indent=2, sort_keys=True)
 print("wrote", os.path.join(state, "service.json"))
