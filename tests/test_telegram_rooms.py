@@ -308,3 +308,91 @@ class WildcardGroupTests(unittest.TestCase):
         from orchestrator.telegram.config import ConfigError, _rooms
         with self.assertRaises(ConfigError):
             _rooms([{"chat_id": 0, "agent": "gemini"}])
+
+
+class LeaderGroupTests(unittest.TestCase):
+    """The leader bot in the shared group: it reads everything, answers when the
+    owner talks to it or to nobody, hands work over with one @mention, and never
+    takes a turn that belongs to another bot."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def make(self, generate=None):
+        import json as _json
+        if generate is None:
+            def generate(prompt):
+                return _json.dumps({"action": "dispatch", "agent": "gemini",
+                                    "prompt": "لخص الفصل الأول"})
+        self.bridge, self.api, self.queue, self.clock = tg_support.bridge_fixture(
+            self.dir,
+            rooms=[{"chat_id": 0, "agent": "leader", "mode": "group", "leader": True,
+                    "allowed_users": [555]}],
+            generate=generate)
+        self.bridge.bot_username = "InstinctLeaderBot"
+        self.bridge.bot_id = self.api.bot_id
+        self.bridge.agent_bots = {"gemini": "Geminiagent001_bot",
+                                  "perplexity": "Perplexityagent003_bot"}
+        return self.bridge
+
+    def test_an_unaddressed_message_is_handed_to_the_right_bot_by_mention(self):
+        self.make()
+        self.api.push("لخص الفصل الأول", chat_id=GROUP)
+        self.bridge.poll_once()
+        self.assertEqual(self.queue.tasks, {})
+        self.assertEqual(self.api.last()["text"], "@Geminiagent001_bot لخص الفصل الأول")
+        self.assertEqual(self.api.last()["chat_id"], GROUP)
+
+    def test_a_message_for_another_bot_is_left_to_that_bot(self):
+        self.make()
+        self.api.push("@Perplexityagent003_bot دوّر على المصدر", chat_id=GROUP)
+        self.bridge.poll_once()
+        self.assertEqual(self.api.sent, [])
+
+    def test_the_leader_answers_itself_when_there_is_nothing_to_hand_over(self):
+        import json as _json
+        self.make(generate=lambda p: _json.dumps({"action": "reply",
+                                                  "reply": "خمسة وكلاء"}))
+        self.api.push("@InstinctLeaderBot كام وكيل؟", chat_id=GROUP)
+        self.bridge.poll_once()
+        self.assertEqual(self.api.last()["text"], "خمسة وكلاء")
+
+    def test_a_bot_message_never_gets_the_leader_talking(self):
+        self.make()
+        self.api.push("أنا خلصت الفصل", chat_id=GROUP, from_bot=True)
+        self.bridge.poll_once()
+        self.assertEqual(self.api.sent, [])
+
+
+class HandoffTests(unittest.TestCase):
+    """A teammate's bot must pick up the leader's mention, and must not answer a
+    bot that is answering it: that would be a loop, not a conversation."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def make(self):
+        self.bridge, self.api, self.queue, self.clock = tg_support.bridge_fixture(
+            self.dir,
+            rooms=[{"chat_id": 0, "agent": "gemini", "mode": "group",
+                    "allowed_users": [555]}])
+        self.bridge.bot_username = "Geminiagent001_bot"
+        self.bridge.bot_id = self.api.bot_id
+
+    def test_a_mention_from_the_leader_bot_is_answered(self):
+        self.make()
+        self.api.push("@Geminiagent001_bot لخص الفصل الأول", chat_id=GROUP, from_bot=True)
+        self.bridge.poll_once()
+        self.assertEqual(len(self.queue.tasks), 1)
+
+    def test_a_bot_replying_to_this_bot_is_not_answered(self):
+        self.make()
+        self.api.push("تمام، خلصت", chat_id=GROUP, from_bot=True, reply_to_bot=True)
+        self.bridge.poll_once()
+        self.assertEqual(self.queue.tasks, {})

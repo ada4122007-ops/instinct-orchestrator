@@ -57,6 +57,9 @@ doc = {
     # An agent's own bot answers every DM itself: no leader, no @, one agent per chat.
     # TG_ROOMS is the JSON list of solo rooms; empty means the old team room.
     "rooms": json.loads(os.environ.get("TG_ROOMS") or "[]"),
+    # TG_AGENT_BOTS: handle -> that agent's own bot username, so a leader bot can
+    # hand work over with one @mention in the shared group.
+    "agent_bots": json.loads(os.environ.get("TG_AGENT_BOTS") or "{}"),
     "leader": {"enabled": os.environ.get("TG_LEADER", "1") == "1", "timeout": 30},
     "redact_env": [token_env, "GEMINI_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY"],
     "log_file": os.path.join(state, "telegram.log"),

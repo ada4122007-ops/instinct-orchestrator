@@ -109,7 +109,7 @@ class State(object):
 
 class Bridge(object):
     def __init__(self, api, queue, roster, leader, state, *, allowed_chats=(),
-                 allowed_users=(), rooms=None, context_messages=15,
+                 allowed_users=(), rooms=None, context_messages=15, agent_bots=None,
                  bot_username=None, bot_id=None,
                  addressed_only=True,
                  poll_timeout=25, max_pending=20, task_timeout=3600.0,
@@ -131,6 +131,11 @@ class Bridge(object):
         # that agent, with no @ and no leader. The team room is not in the table and
         # keeps working exactly as before, which is what makes the migration safe.
         self.context_messages = max(0, int(context_messages))
+        self.agent_bots = {}
+        for handle, bot in (agent_bots or {}).items():
+            name = str(bot or "").strip().lstrip("@")
+            if name:
+                self.agent_bots[str(handle).strip().lower()] = name
         self.rooms = {}
         for room in rooms or ():
             key = (int(room["chat_id"]),
@@ -138,6 +143,7 @@ class Bridge(object):
             self.rooms[key] = {
                 "agent": str(room["agent"]),
                 "mode": str(room.get("mode") or "solo"),
+                "leader": bool(room.get("leader")),
                 "allowed_users": {int(u) for u in (room.get("allowed_users") or ())},
             }
         self.bot_username = (bot_username or "").lstrip("@") or None
@@ -248,7 +254,8 @@ class Bridge(object):
             self.state.counters["ignored"] += 1
             self.log("ignored_chat", chat_id=incoming.chat_id)
             return
-        if self.allowed_users and incoming.user_id not in self.allowed_users:
+        if (self.allowed_users and not incoming.from_bot
+                and incoming.user_id not in self.allowed_users):
             self.state.counters["ignored"] += 1
             self.log("ignored_user", chat_id=incoming.chat_id, user_id=incoming.user_id)
             return
@@ -259,13 +266,24 @@ class Bridge(object):
         if room is not None and room.get("mode") == "group":
             # A shared group: every bot sees every message, only the one the owner
             # addressed answers. The rest stay silent and keep the context.
+            if room.get("leader"):
+                self._leader_group(incoming, room)
+                return
+            if incoming.from_bot and incoming.reply_to_bot:
+                # A bot answering a bot is a loop, not a conversation.
+                self.state.counters["ignored"] += 1
+                self.log("group_silent", chat_id=incoming.chat_id, reason="bot loop")
+                return
             if not self._addressed_to_me(incoming):
                 self.state.counters["ignored"] += 1
                 self.log("group_silent", chat_id=incoming.chat_id,
                          thread_id=incoming.thread_id, agent=room["agent"])
                 return
-            if room["allowed_users"] and incoming.user_id not in room["allowed_users"]:
+            if (room["allowed_users"] and not incoming.from_bot
+                    and incoming.user_id not in room["allowed_users"]):
                 self.state.counters["ignored"] += 1
+                self.log("ignored_user", chat_id=incoming.chat_id,
+                         user_id=incoming.user_id, room=room["agent"])
                 return
             self.log("routed", kind="group", chat_id=incoming.chat_id,
                      thread_id=incoming.thread_id, agents=[room["agent"]])
@@ -284,6 +302,11 @@ class Bridge(object):
                 self.log("ignored_user", chat_id=incoming.chat_id,
                          thread_id=incoming.thread_id, user_id=incoming.user_id,
                          room=room["agent"])
+                return
+            if room.get("leader"):
+                self.log("routed", kind="solo_leader", chat_id=incoming.chat_id,
+                         thread_id=incoming.thread_id, agents=[room["agent"]])
+                self._leader_answer(incoming, incoming.text or "", in_group=False)
                 return
             self.log("routed", kind="solo", chat_id=incoming.chat_id,
                      thread_id=incoming.thread_id, agents=[room["agent"]])
@@ -362,6 +385,81 @@ class Bridge(object):
         for token in ("@" + handle, "@" + handle.lower()):
             out = out.replace(token, " ")
         return " ".join(out.split()).strip()
+
+    def _leader_group(self, incoming, room):
+        """The leader bot in the shared group.
+
+        It reads everything, and it answers in two cases: the owner talked to it,
+        or the owner talked to nobody in particular. When the message names another
+        bot, that bot's turn - the leader stays out of it. Its work is handing the
+        task to the right bot, by mentioning it in the group.
+        """
+        if incoming.from_bot:
+            self.state.counters["ignored"] += 1
+            self.log("group_silent", chat_id=incoming.chat_id, reason="from a bot",
+                     agent=room["agent"])
+            return
+        if room["allowed_users"] and incoming.user_id not in room["allowed_users"]:
+            self.state.counters["ignored"] += 1
+            self.log("ignored_user", chat_id=incoming.chat_id, user_id=incoming.user_id,
+                     room=room["agent"])
+            return
+        text = self._strip_bot_mention(incoming.text or "")
+        if text.startswith("/"):
+            self.command(protocol.route(incoming, self.roster, self.bot_username,
+                                        addressed_only=False))
+            return
+        if not self._addressed_to_me(incoming) and self._mentions_other_bot(incoming):
+            self.state.counters["ignored"] += 1
+            self.log("group_silent", chat_id=incoming.chat_id, reason="another bot",
+                     agent=room["agent"])
+            return
+        self.log("routed", kind="group_leader", chat_id=incoming.chat_id,
+                 message_id=incoming.message_id, agents=[room["agent"]])
+        self._leader_answer(incoming, text, in_group=True)
+
+    def _mentions_other_bot(self, incoming):
+        text = (incoming.text or "").lower()
+        mine = (self.bot_username or "").lower()
+        for bot in self.agent_bots.values():
+            name = (bot or "").lower()
+            if name and name != mine and ("@" + name) in text:
+                return True
+        return False
+
+    def _leader_answer(self, incoming, text, in_group):
+        chat_id = incoming.chat_id
+        if not text.strip():
+            return
+        decision = self.leader.decide(text)
+        if decision.action == "reply":
+            self.state.counters["answered"] += 1
+            self._say(chat_id, decision.reply, incoming.message_id)
+            return
+        if decision.action == "propose_effect":
+            self.state.staged[str(chat_id)] = {
+                "agent": decision.agent, "prompt": decision.prompt,
+                "effect": decision.effect, "created": self.clock(),
+                "message_id": incoming.message_id, "skill": decision.skill,
+            }
+            out = render.render_confirm(self._agent_name(decision.agent),
+                                        decision.effect, decision.prompt)
+            if decision.reply:
+                out = decision.reply + "\n\n" + out
+            self._say(chat_id, out, incoming.message_id)
+            return
+        if not in_group:
+            self.dispatch(decision.agent, decision.prompt, incoming, skill=decision.skill)
+            return
+        bot = self.agent_bots.get(str(decision.agent or "").lower())
+        if not bot:
+            self._say(chat_id, "%s — مفيش بوت ليه في الجروب لسه."
+                      % self._agent_name(decision.agent), incoming.message_id)
+            self.log("handoff_missing_bot", chat_id=chat_id, agent=decision.agent)
+            return
+        # Handing it over is one mention: the teammate's own bot picks it up.
+        self.log("handoff", chat_id=chat_id, agent=decision.agent, bot=bot)
+        self._say(chat_id, "@%s %s" % (bot, decision.prompt), incoming.message_id)
 
     def _wildcard_group_room(self):
         """The group room that answers in whichever group this bot is added to."""

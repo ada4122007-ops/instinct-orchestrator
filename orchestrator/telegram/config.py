@@ -15,7 +15,7 @@ KNOWN = frozenset({
     "allowed_users", "addressed_only", "roster", "state_file", "poll_timeout",
     "max_pending", "task_timeout", "stall_notice", "send_interval", "default_agent",
     "leader", "redact_env", "log_file", "room_note", "token_guard", "skills_dir",
-    "rooms", "context_messages",
+    "rooms", "context_messages", "agent_bots",
 })
 
 DEFAULTS = {
@@ -35,6 +35,9 @@ DEFAULTS = {
     "skills_dir": "",
     "token_guard": {"enabled": True, "reserved_env": [], "reserved_files": [],
                     "lock_dir": "/tmp"},
+    # handle -> bot username, so a leader bot can hand work to a teammate's own bot
+    # by mentioning it in the shared group.
+    "agent_bots": {},
 }
 
 HTTP_KNOWN = frozenset({"base_url", "token_env", "token_file", "timeout"})
@@ -61,7 +64,8 @@ def _rooms(value):
     for item in value:
         if not isinstance(item, dict):
             raise ConfigError("every room must be an object")
-        unknown = set(item) - {"chat_id", "thread_id", "agent", "allowed_users", "mode"}
+        unknown = set(item) - {"chat_id", "thread_id", "agent", "allowed_users", "mode",
+                               "leader"}
         if unknown:
             raise ConfigError("room has unknown keys: %s" % ", ".join(sorted(unknown)))
         if "chat_id" not in item or "agent" not in item:
@@ -83,6 +87,7 @@ def _rooms(value):
             "thread_id": int(thread) if thread is not None else None,
             "agent": str(item["agent"]).strip().lstrip("@").lower(),
             "mode": _room_mode(item.get("mode")),
+            "leader": bool(item.get("leader")),
             "allowed_users": _int_list(item.get("allowed_users") or [], "rooms.allowed_users"),
         })
     return out
