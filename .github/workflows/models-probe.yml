@@ -1,0 +1,72 @@
+name: models-probe
+# A throwaway probe: does GitHub Models answer for this account, and which models
+# does it list? It prints the catalog and one five-token reply, and nothing else -
+# no secret is echoed, and the token is the ephemeral one Actions mints.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  models: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Ask GitHub Models for the catalog and one reply
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.error
+
+          token = os.environ["TOKEN"]
+          base = "https://models.github.ai"
+
+          def call(path, body=None):
+              req = urllib.request.Request(
+                  base + path,
+                  data=json.dumps(body).encode() if body is not None else None,
+                  headers={"Authorization": "Bearer " + token,
+                           "Content-Type": "application/json",
+                           "Accept": "application/json"})
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as r:
+                      return r.status, r.read().decode("utf-8", "replace")
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read().decode("utf-8", "replace")
+              except Exception as e:
+                  return None, "%s: %s" % (type(e).__name__, e)
+
+          status, body = call("/catalog/models")
+          print("catalog status:", status)
+          ids = []
+          try:
+              doc = json.loads(body)
+              if isinstance(doc, list):
+                  ids = [m.get("id") for m in doc if isinstance(m, dict)]
+              elif isinstance(doc, dict):
+                  ids = [m.get("id") for m in doc.get("data") or [] if isinstance(m, dict)]
+          except ValueError:
+              print("catalog body (first 400):", body[:400])
+          print("catalog count:", len(ids))
+          print("catalog sample:", ", ".join([i for i in ids if i][:40]))
+
+          pick = None
+          for want in ("openai/gpt-4o-mini", "openai/gpt-4.1-mini", "gpt-4o-mini", "openai/gpt-4.1"):
+              if want in ids:
+                  pick = want
+                  break
+          if pick is None:
+              for i in ids:
+                  if i and "gpt" in i and "mini" in i:
+                      pick = i
+                      break
+          print("picked:", pick)
+          if pick:
+              status, body = call("/inference/chat/completions",
+                                  {"model": pick,
+                                   "messages": [{"role": "user", "content": "say ok"}],
+                                   "max_tokens": 5})
+              print("inference status:", status)
+              print("inference body (first 600):", body[:600])
+PY
