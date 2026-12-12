@@ -38,7 +38,7 @@ jobs:
       TG_ALLOWED_USERS: ${{ vars.TG_OWNER_ID }}
       TG_LEADER: "0"
       TG_DEFAULT_AGENT: gemini
-      TG_AGENT_BOTS: '{"gemini":"Geminiagent001_bot","perplexity":"Perplexityagent003_bot","chatgpt":"Chatgptagent002_bot"}'
+      TG_AGENT_BOTS: '{"gemini":"Geminiagent001_bot","perplexity":"Perplexityagent003_bot","chatgpt":"Chatgptagent002_bot","manus":"Manusagent005_bot"}'
       TG_TOKEN_ENV: TELEGRAM_ROOM_BOT_TOKEN
       TELEGRAM_ROOM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_GEMINI }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -136,7 +136,7 @@ jobs:
       TG_ALLOWED_USERS: ${{ vars.TG_OWNER_ID }}
       TG_LEADER: "0"
       TG_DEFAULT_AGENT: perplexity
-      TG_AGENT_BOTS: '{"gemini":"Geminiagent001_bot","perplexity":"Perplexityagent003_bot","chatgpt":"Chatgptagent002_bot"}'
+      TG_AGENT_BOTS: '{"gemini":"Geminiagent001_bot","perplexity":"Perplexityagent003_bot","chatgpt":"Chatgptagent002_bot","manus":"Manusagent005_bot"}'
       TG_TOKEN_ENV: TELEGRAM_ROOM_BOT_TOKEN
       TELEGRAM_ROOM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_PERPLEXITY }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -234,7 +234,7 @@ jobs:
       TG_ALLOWED_USERS: ${{ vars.TG_OWNER_ID }}
       TG_LEADER: "0"
       TG_DEFAULT_AGENT: chatgpt
-      TG_AGENT_BOTS: '{"gemini":"Geminiagent001_bot","perplexity":"Perplexityagent003_bot","chatgpt":"Chatgptagent002_bot"}'
+      TG_AGENT_BOTS: '{"gemini":"Geminiagent001_bot","perplexity":"Perplexityagent003_bot","chatgpt":"Chatgptagent002_bot","manus":"Manusagent005_bot"}'
       TG_TOKEN_ENV: TELEGRAM_ROOM_BOT_TOKEN
       TELEGRAM_ROOM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_CHATGPT }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -332,7 +332,7 @@ jobs:
       TG_ALLOWED_USERS: ${{ vars.TG_OWNER_ID }}
       TG_LEADER: "0"
       TG_DEFAULT_AGENT: opencode
-      TG_AGENT_BOTS: '{"gemini":"Geminiagent001_bot","perplexity":"Perplexityagent003_bot","chatgpt":"Chatgptagent002_bot"}'
+      TG_AGENT_BOTS: '{"gemini":"Geminiagent001_bot","perplexity":"Perplexityagent003_bot","chatgpt":"Chatgptagent002_bot","manus":"Manusagent005_bot"}'
       TG_TOKEN_ENV: TELEGRAM_ROOM_BOT_TOKEN
       TELEGRAM_ROOM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_OPENCODE }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -430,7 +430,7 @@ jobs:
       TG_ALLOWED_USERS: ${{ vars.TG_OWNER_ID }}
       TG_LEADER: "0"
       TG_DEFAULT_AGENT: manus
-      TG_AGENT_BOTS: '{"gemini":"Geminiagent001_bot","perplexity":"Perplexityagent003_bot","chatgpt":"Chatgptagent002_bot"}'
+      TG_AGENT_BOTS: '{"gemini":"Geminiagent001_bot","perplexity":"Perplexityagent003_bot","chatgpt":"Chatgptagent002_bot","manus":"Manusagent005_bot"}'
       TG_TOKEN_ENV: TELEGRAM_ROOM_BOT_TOKEN
       TELEGRAM_ROOM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_MANUS }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -529,7 +529,7 @@ jobs:
       TG_ALLOWED_USERS: ${{ vars.TG_OWNER_ID }}
       TG_LEADER: "1"
       TG_DEFAULT_AGENT: leader
-      TG_AGENT_BOTS: '{"gemini":"Geminiagent001_bot","perplexity":"Perplexityagent003_bot","chatgpt":"Chatgptagent002_bot"}'
+      TG_AGENT_BOTS: '{"gemini":"Geminiagent001_bot","perplexity":"Perplexityagent003_bot","chatgpt":"Chatgptagent002_bot","manus":"Manusagent005_bot"}'
       TG_TOKEN_ENV: TELEGRAM_ROOM_BOT_TOKEN
       TELEGRAM_ROOM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_LEADER }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}

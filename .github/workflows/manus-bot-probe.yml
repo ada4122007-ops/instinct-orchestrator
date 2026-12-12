@@ -1,0 +1,89 @@
+name: manus-bot-probe
+# What proves the manus bot without sending a message to anybody:
+#   1. getMe - who the token is (username and id, never the token)
+#   2. --route - how a direct message to that bot routes, through the real parser
+#      and the real room config
+# The room is never started here and nothing is written to Telegram. The Arabic
+# answer from the manus capability is proved by capability-probe.yml, which runs a
+# real task through the real queue.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      TELEGRAM_ROOM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_MANUS }}
+      TG_OWNER_ID: ${{ vars.TG_OWNER_ID }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GEMINI_MODELS: "gemini-3.5-flash-lite,gemini-3.5-flash,gemini-3-flash-preview"
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      EXTRA_PROVIDERS: openrouter,cloudflare
+      CLOUDFLARE_BASE_URL: https://ai-gateway.ada4122007.workers.dev/v1
+      CLOUDFLARE_API_KEY: ${{ secrets.CLOUDFLARE_AI_TOKEN }}
+      CLOUDFLARE_MODELS: "@cf/openai/gpt-oss-120b,@cf/zai-org/glm-4.7-flash"
+      OPENROUTER_MODELS: "meta/muse-ember-1.1:free,nvidia/nemotron-3.5-super-vl:free"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Who is the manus bot
+        run: |
+          set -eu
+          if [ -z "${TELEGRAM_ROOM_BOT_TOKEN:-}" ]; then
+            echo "::notice::manus has no bot token yet (secret TELEGRAM_BOT_MANUS); nothing to ask."
+            exit 0
+          fi
+          python3 - <<'PY'
+          import json, os, urllib.request
+          token = os.environ["TELEGRAM_ROOM_BOT_TOKEN"]
+          with urllib.request.urlopen(
+                  "https://api.telegram.org/bot%s/getMe" % token, timeout=20) as r:
+              me = json.loads(r.read().decode())["result"]
+          print("manus  @%s  id=%s  token ok" % (me.get("username"), me.get("id")))
+          PY
+      - name: How a direct message to manus routes
+        run: |
+          set -eu
+          DIR="$RUNNER_TEMP/room"
+          mkdir -p "$DIR"
+          python3 - "$DIR" <<'PY'
+          import json, os, sys
+          d = sys.argv[1]
+          owner = int(os.environ["TG_OWNER_ID"])
+          doc = {
+              "base_dir": os.path.join(d, "data"),
+              "queue": "inbox",
+              "token_env": "TELEGRAM_ROOM_BOT_TOKEN",
+              "token_file": None,
+              "allowed_chats": [owner],
+              "allowed_users": [owner],
+              "addressed_only": False,
+              "roster": os.path.abspath("agents/team.json"),
+              "state_file": os.path.join(d, "telegram-state.json"),
+              "poll_timeout": 25,
+              "max_pending": 20,
+              "task_timeout": 3600,
+              "stall_notice": 120,
+              "send_interval": 1.0,
+              "default_agent": "manus",
+              "rooms": [{"chat_id": owner, "agent": "manus"}],
+              "agent_bots": {"manus": "Manusagent005_bot"},
+              "leader": {"enabled": False, "timeout": 30},
+              "redact_env": ["TELEGRAM_ROOM_BOT_TOKEN", "GEMINI_API_KEY",
+                             "GROQ_API_KEY", "OPENROUTER_API_KEY"],
+              "log_file": os.path.join(d, "telegram.log"),
+              "token_guard": {"enabled": True,
+                              "reserved_env": ["TELEGRAM_BOT_TOKEN", "TELEGRAM_BRIDGE_TOKEN"],
+                              "reserved_files": [], "lock_dir": d},
+          }
+          with open(os.path.join(d, "telegram.json"), "w", encoding="utf-8") as f:
+              json.dump(doc, f, indent=2, sort_keys=True)
+          print("wrote", os.path.join(d, "telegram.json"))
+          PY
+          echo "--- the team, as the room sees it"
+          python3 -m orchestrator.telegram --config "$DIR/telegram.json" --agents
+          echo "--- routing of one Arabic request"
+          python3 -m orchestrator.telegram --config "$DIR/telegram.json" \
+            --route "افتح https://example.com وقولي العنوان الرئيسي اللي في الصفحة"

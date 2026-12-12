@@ -13,6 +13,7 @@ jobs:
       TG_GEMINI: ${{ secrets.TELEGRAM_BOT_GEMINI }}
       TG_PERPLEXITY: ${{ secrets.TELEGRAM_BOT_PERPLEXITY }}
       TG_CHATGPT: ${{ secrets.TELEGRAM_BOT_CHATGPT }}
+      TG_MANUS: ${{ secrets.TELEGRAM_BOT_MANUS }}
       TG_LEADER: ${{ secrets.TELEGRAM_BOT_LEADER }}
     steps:
       - name: Ask each bot who it is
@@ -23,6 +24,7 @@ jobs:
           bots = [("gemini", os.environ.get("TG_GEMINI")),
                   ("perplexity", os.environ.get("TG_PERPLEXITY")),
                   ("chatgpt", os.environ.get("TG_CHATGPT")),
+                  ("manus", os.environ.get("TG_MANUS")),
                   ("leader", os.environ.get("TG_LEADER"))]
           for name, token in bots:
               if not token:

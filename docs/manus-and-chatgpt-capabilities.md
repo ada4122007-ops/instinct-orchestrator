@@ -42,3 +42,24 @@ So the API path is closed until Manus reopens sign-up or the owner has an existi
 account. No key exists, and nothing on his account was changed. If it reopens, the
 worker to write is `scripts/manus_task.py` against `https://api.manus.ai` with the
 `x-manus-api-key` header, and the capability swaps in with no change to the room.
+
+## The manus bot (2026-12-12)
+
+The owner put a bot token in his vault as "Telegram bot token - Manus". It is a
+BotFather token, not a Manus API key: `getMe` answers `@Manusagent005_bot`, id
+8856470755, name Manus, and a Manus API key would not be a Telegram token at all.
+
+So what this token buys is a bot of its own for the manus agent, the same shape as
+gemini, perplexity and chatgpt: the `manus` job in `telegram-agents.yml` was already
+written and waiting for `TELEGRAM_BOT_MANUS`, and the token is now that secret. The
+agent is added to `TG_AGENT_BOTS` in every job, so the leader can hand it work with one
+mention, and `bots-health.yml` asks it `getMe` with the others.
+
+It does not buy Manus's own execution engine. The body behind the capability is still
+`scripts/web_task.py`, the read-only web agent, because no Manus API key exists (see
+"The Manus API is deferred" above). When one does, `scripts/manus_task.py` replaces the
+worker and the room does not change.
+
+Evidence to run: `manus-bot-probe.yml` (who the token is, and how a DM to it routes,
+with nothing sent to Telegram) and `capability-probe.yml` (a real Arabic answer from
+the manus capability through the real queue).
