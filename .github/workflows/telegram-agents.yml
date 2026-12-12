@@ -97,6 +97,14 @@ jobs:
         id: ready
         run: |
           set -eu
+          # A bot that answers through its webhook (the Cloudflare Worker) is not
+          # polled here: a webhook and getUpdates cannot both be set, and two readers
+          # of one token lose messages.
+          if [ -n "$(python3 scripts/bot_webhook_url.py "$TELEGRAM_ROOM_BOT_TOKEN" || true)" ]; then
+            echo "::notice::$TG_DEFAULT_AGENT answers through its webhook; this poller stands down."
+            echo "run=no" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [ -z "${TELEGRAM_ROOM_BOT_TOKEN:-}" ]; then
             echo "::notice::gemini has no bot token yet (secret TELEGRAM_BOT_GEMINI); nothing to poll."
             echo "run=no" >> "$GITHUB_OUTPUT"
@@ -195,6 +203,14 @@ jobs:
         id: ready
         run: |
           set -eu
+          # A bot that answers through its webhook (the Cloudflare Worker) is not
+          # polled here: a webhook and getUpdates cannot both be set, and two readers
+          # of one token lose messages.
+          if [ -n "$(python3 scripts/bot_webhook_url.py "$TELEGRAM_ROOM_BOT_TOKEN" || true)" ]; then
+            echo "::notice::$TG_DEFAULT_AGENT answers through its webhook; this poller stands down."
+            echo "run=no" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [ -z "${TELEGRAM_ROOM_BOT_TOKEN:-}" ]; then
             echo "::notice::perplexity has no bot token yet (secret TELEGRAM_BOT_PERPLEXITY); nothing to poll."
             echo "run=no" >> "$GITHUB_OUTPUT"
@@ -293,6 +309,14 @@ jobs:
         id: ready
         run: |
           set -eu
+          # A bot that answers through its webhook (the Cloudflare Worker) is not
+          # polled here: a webhook and getUpdates cannot both be set, and two readers
+          # of one token lose messages.
+          if [ -n "$(python3 scripts/bot_webhook_url.py "$TELEGRAM_ROOM_BOT_TOKEN" || true)" ]; then
+            echo "::notice::$TG_DEFAULT_AGENT answers through its webhook; this poller stands down."
+            echo "run=no" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [ -z "${TELEGRAM_ROOM_BOT_TOKEN:-}" ]; then
             echo "::notice::chatgpt has no bot token yet (secret TELEGRAM_BOT_CHATGPT); nothing to poll."
             echo "run=no" >> "$GITHUB_OUTPUT"
@@ -400,6 +424,14 @@ jobs:
         id: ready
         run: |
           set -eu
+          # A bot that answers through its webhook (the Cloudflare Worker) is not
+          # polled here: a webhook and getUpdates cannot both be set, and two readers
+          # of one token lose messages.
+          if [ -n "$(python3 scripts/bot_webhook_url.py "$TELEGRAM_ROOM_BOT_TOKEN" || true)" ]; then
+            echo "::notice::$TG_DEFAULT_AGENT answers through its webhook; this poller stands down."
+            echo "run=no" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [ -z "${TELEGRAM_ROOM_BOT_TOKEN:-}" ]; then
             echo "::notice::opencode has no bot token yet (secret TELEGRAM_BOT_OPENCODE); nothing to poll."
             echo "run=no" >> "$GITHUB_OUTPUT"
@@ -498,6 +530,14 @@ jobs:
         id: ready
         run: |
           set -eu
+          # A bot that answers through its webhook (the Cloudflare Worker) is not
+          # polled here: a webhook and getUpdates cannot both be set, and two readers
+          # of one token lose messages.
+          if [ -n "$(python3 scripts/bot_webhook_url.py "$TELEGRAM_ROOM_BOT_TOKEN" || true)" ]; then
+            echo "::notice::$TG_DEFAULT_AGENT answers through its webhook; this poller stands down."
+            echo "run=no" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [ -z "${TELEGRAM_ROOM_BOT_TOKEN:-}" ]; then
             echo "::notice::manus has no bot token yet (secret TELEGRAM_BOT_MANUS); nothing to poll."
             echo "run=no" >> "$GITHUB_OUTPUT"
@@ -597,6 +637,14 @@ jobs:
         id: ready
         run: |
           set -eu
+          # A bot that answers through its webhook (the Cloudflare Worker) is not
+          # polled here: a webhook and getUpdates cannot both be set, and two readers
+          # of one token lose messages.
+          if [ -n "$(python3 scripts/bot_webhook_url.py "$TELEGRAM_ROOM_BOT_TOKEN" || true)" ]; then
+            echo "::notice::$TG_DEFAULT_AGENT answers through its webhook; this poller stands down."
+            echo "run=no" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [ -z "${TELEGRAM_ROOM_BOT_TOKEN:-}" ]; then
             echo "::notice::the leader bot has no token yet (secret TELEGRAM_BOT_LEADER); nothing to poll."
             echo "run=no" >> "$GITHUB_OUTPUT"

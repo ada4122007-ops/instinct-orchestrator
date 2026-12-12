@@ -1,0 +1,13 @@
+name = "tg-agents"
+main = "index.js"
+compatibility_date = "2026-12-01"
+
+# The model runs on Workers AI, in the same account and the same call: no key to leak
+# and no second hop.
+[ai]
+binding = "AI"
+
+[vars]
+# The path secret Telegram must present. Set it with:
+#   wrangler secret put WEBHOOK_SECRET
+# and the bot tokens with: wrangler secret put MANUS_BOT_TOKEN (and one per agent).

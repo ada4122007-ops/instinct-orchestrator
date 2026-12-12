@@ -1,0 +1,84 @@
+// One Cloudflare Worker, one path per bot: /tg/<agent>/<secret>
+//
+// It answers in the second the message arrives, instead of waiting for a GitHub job:
+// Telegram calls this URL, the Worker asks the model, and the answer goes back on the
+// same call. The rules are the room's rules, kept here on purpose:
+//   - a bot answers only when the owner addresses it: an @mention of its own username,
+//     or a reply to one of its messages;
+//   - a message from a bot is context, never a task;
+//   - nothing is dispatched to another agent, ever.
+//
+// Nothing in this file can pay, publish or message anyone but the chat that asked.
+
+import { AGENTS } from "./agents.generated.js";
+
+const ok = () => new Response("ok");
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const parts = url.pathname.split("/").filter(Boolean);
+    if (parts.length < 3 || parts[0] !== "tg") {
+      return new Response("not found", { status: 404 });
+    }
+    const [, agent, secret] = parts;
+    const cfg = AGENTS[agent];
+    if (!cfg) return new Response("unknown agent", { status: 404 });
+    if (!env.WEBHOOK_SECRET || secret !== env.WEBHOOK_SECRET) {
+      return new Response("forbidden", { status: 403 });
+    }
+
+    let update;
+    try {
+      update = await request.json();
+    } catch (e) {
+      return ok();
+    }
+    const msg = update.message || update.edited_message;
+    if (!msg || !msg.text) return ok();
+    if (msg.from && msg.from.is_bot) return ok();
+
+    const mine = cfg.username.toLowerCase();
+    const text = msg.text;
+    const mentioned = text.toLowerCase().includes("@" + mine);
+    const repliedTo =
+      msg.reply_to_message &&
+      msg.reply_to_message.from &&
+      String(msg.reply_to_message.from.username || "").toLowerCase() === mine;
+    if (!mentioned && !repliedTo) return ok();
+
+    const task = text.replace(new RegExp("@" + mine, "ig"), " ").replace(/\s+/g, " ").trim();
+    if (!task) return ok();
+
+    let answer;
+    try {
+      answer = await ask(env, cfg, task);
+    } catch (e) {
+      answer = "حصلت مشكلة في الموديل: " + String(e && e.message ? e.message : e).slice(0, 200);
+    }
+    await send(env, cfg, msg.chat.id, answer, msg.message_id);
+    return ok();
+  },
+};
+
+async function ask(env, cfg, task) {
+  const messages = [
+    { role: "system", content: cfg.soul || "" },
+    { role: "user", content: task },
+  ];
+  const out = await env.AI.run(cfg.model, { messages });
+  return String(out.response || out.result || "").trim() || "مفيش رد من الموديل.";
+}
+
+async function send(env, cfg, chatId, text, replyTo) {
+  const token = env[cfg.tokenEnv];
+  if (!token) throw new Error("no token for " + cfg.handle);
+  const body = { chat_id: chatId, text: text.slice(0, 4000), disable_web_page_preview: true };
+  if (replyTo) body.reply_to_message_id = replyTo;
+  const r = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!r.ok) throw new Error("send failed: " + (await r.text()).slice(0, 200));
+}
