@@ -45,7 +45,13 @@ export default {
       msg.reply_to_message &&
       msg.reply_to_message.from &&
       String(msg.reply_to_message.from.username || "").toLowerCase() === mine;
-    if (!mentioned && !repliedTo) return ok();
+    // A private chat is already addressed to this bot: nobody writes there by accident.
+    // In a group, the owner's rule (2026-12-12) is that a bot answers when he names it
+    // or replies to it - except the leader, who answers anything in the group without
+    // being named.
+    const isPrivate = msg.chat && msg.chat.type === "private";
+    const addressed = isPrivate || mentioned || repliedTo || cfg.alwaysAnswer === true;
+    if (!addressed) return ok();
 
     const task = text.replace(new RegExp("@" + mine, "ig"), " ").replace(/\s+/g, " ").trim();
     if (!task) return ok();

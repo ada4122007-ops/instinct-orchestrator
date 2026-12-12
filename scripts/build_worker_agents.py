@@ -42,6 +42,9 @@ def main():
             "handle": handle,
             # The researcher's work needs pages it actually read.
             "search": handle == "perplexity",
+            # The leader answers any group message without being named; the others
+            # wait to be addressed.
+            "alwaysAnswer": handle == "leader",
             "username": username,
             "tokenEnv": handle.upper() + "_BOT_TOKEN",
             "model": MODEL,
