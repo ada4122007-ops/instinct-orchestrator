@@ -181,17 +181,20 @@ class GuardTests(Base):
         self.assertEqual(self.queue.tasks, {})
         self.assertEqual(self.api.sent, [])
 
-    def test_a_reply_to_the_bot_reaches_the_leader(self):
+    def test_a_reply_to_the_bot_reaches_the_leader_and_queues_nothing(self):
+        # The owner's rule (2026-12-12): the leader answers; it does not send the work
+        # to an agent he did not name.
         self.make(generate=dispatch_to("perplexity"))
         self.say("دوّر على حكم", reply_to_bot=True)
-        task_id, task = self.queue.last_task()
-        self.assertTrue(task_id.endswith("_perplexity"))
-        self.assertIn("المهمة", task["prompt"])
+        self.assertEqual(self.queue.tasks, {})
+        self.assertIn("Perplexity", self.api.last()["text"])
 
     def test_a_private_chat_works_without_a_mention(self):
+        # A DM reaches the leader without an @, and the leader answers it itself.
         self.make(addressed_only=False)
         self.say("لخص المحاضرة", chat_type="private")
-        self.assertEqual(len(self.queue.tasks), 1)
+        self.assertEqual(self.queue.tasks, {})
+        self.assertEqual(len(self.api.sent), 1)
 
 
 class LeaderTests(Base):
@@ -201,15 +204,23 @@ class LeaderTests(Base):
         self.assertEqual(self.queue.tasks, {})
         self.assertIn("الفريق خمسة", self.api.last()["text"])
 
-    def test_a_leader_without_a_model_still_gets_the_work_done(self):
+    def test_a_leader_without_a_model_queues_nothing_and_says_where_to_send_it(self):
         self.make()
         self.say("لخص المحاضرة", reply_to_bot=True)
-        self.assertEqual(len(self.queue.tasks), 1)
-        self.assertIn("القائد مش قادر", self.api.sent[0]["text"])
+        self.assertEqual(self.queue.tasks, {})
+        self.assertIn("ابعتها له بنفسك", self.api.last()["text"])
 
-    def test_the_leader_picks_the_agent_it_names(self):
+    def test_a_dispatch_decision_queues_nothing(self):
+        # The owner's rule (2026-12-12): the leader answers, it does not hand work to
+        # an agent on its own judgement.
         self.make(generate=dispatch_to("perplexity"))
         self.say("دوّر على حكم الشريعة في البيتكوين", reply_to_bot=True)
+        self.assertEqual(self.queue.tasks, {})
+        self.assertIn("ابعتها له بنفسك", self.api.last()["text"])
+
+    def test_the_agent_the_owner_names_gets_the_task(self):
+        self.make(generate=dispatch_to("perplexity"))
+        self.say("@perplexity دوّر على حكم الشريعة في البيتكوين", reply_to_bot=True)
         task_id, _ = self.queue.last_task()
         self.assertTrue(task_id.endswith("_perplexity"))
 

@@ -344,3 +344,21 @@ cancel a task).
 * Values named in `redact_env` are scrubbed from outgoing text, so a key that reaches an
   answer does not reach the room.
 * The state file holds ids and timestamps, never message text or a token.
+
+## The owner's rule: nothing is dispatched for him (2026-12-12)
+
+His words: he talks to the agents himself, and the one he addresses is the one that
+answers. No middleman. So, in code:
+
+- A bot in the group answers only when the message mentions its own bot username or
+  replies to one of its messages. Not mentioned means silent, and that includes the
+  leader: "nobody was named, so the leader speaks" is gone.
+- The leader never dispatches. A message it would once have handed to an agent now
+  gets an answer that names the agent and says where to send the task
+  (`_point_at_agent`). The only task the leader can create is the one the owner wrote
+  with an @handle himself.
+- A message from one bot never creates work in another bot's room. Bot talk is
+  context, not a task.
+
+The tests that hold this: `LeaderGroupTests`, `HandoffTests` and the leader cases in
+`tests/test_telegram_bridge.py`.

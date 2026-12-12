@@ -311,9 +311,9 @@ class WildcardGroupTests(unittest.TestCase):
 
 
 class LeaderGroupTests(unittest.TestCase):
-    """The leader bot in the shared group: it reads everything, answers when the
-    owner talks to it or to nobody, hands work over with one @mention, and never
-    takes a turn that belongs to another bot."""
+    """The leader bot in the shared group: it reads everything, and it answers only
+    when the owner addressed it. It never takes a turn that belongs to another bot,
+    and it never hands work to one (the owner's rule, 2026-12-12)."""
 
     def setUp(self):
         self.dir = tempfile.mkdtemp()
@@ -338,13 +338,12 @@ class LeaderGroupTests(unittest.TestCase):
                                   "perplexity": "Perplexityagent003_bot"}
         return self.bridge
 
-    def test_an_unaddressed_message_is_handed_to_the_right_bot_by_mention(self):
+    def test_an_unaddressed_message_gets_no_task_and_no_handoff(self):
         self.make()
         self.api.push("لخص الفصل الأول", chat_id=GROUP)
         self.bridge.poll_once()
         self.assertEqual(self.queue.tasks, {})
-        self.assertEqual(self.api.last()["text"], "@Geminiagent001_bot لخص الفصل الأول")
-        self.assertEqual(self.api.last()["chat_id"], GROUP)
+        self.assertEqual(self.api.sent, [])
 
     def test_a_message_for_another_bot_is_left_to_that_bot(self):
         self.make()
@@ -385,11 +384,12 @@ class HandoffTests(unittest.TestCase):
         self.bridge.bot_username = "Geminiagent001_bot"
         self.bridge.bot_id = self.api.bot_id
 
-    def test_a_mention_from_the_leader_bot_is_answered(self):
+    def test_a_mention_from_another_bot_creates_no_task(self):
         self.make()
         self.api.push("@Geminiagent001_bot لخص الفصل الأول", chat_id=GROUP, from_bot=True)
         self.bridge.poll_once()
-        self.assertEqual(len(self.queue.tasks), 1)
+        self.assertEqual(self.queue.tasks, {})
+        self.assertEqual(self.api.sent, [])
 
     def test_a_bot_replying_to_this_bot_is_not_answered(self):
         self.make()

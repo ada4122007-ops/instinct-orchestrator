@@ -269,10 +269,11 @@ class Bridge(object):
             if room.get("leader"):
                 self._leader_group(incoming, room)
                 return
-            if incoming.from_bot and incoming.reply_to_bot:
-                # A bot answering a bot is a loop, not a conversation.
+            if incoming.from_bot:
+                # The owner's rule (2026-12-12): no bot hands work to another bot.
+                # Whatever the bots say to each other stays context, never a task.
                 self.state.counters["ignored"] += 1
-                self.log("group_silent", chat_id=incoming.chat_id, reason="bot loop")
+                self.log("group_silent", chat_id=incoming.chat_id, reason="from a bot")
                 return
             if not self._addressed_to_me(incoming):
                 self.state.counters["ignored"] += 1
@@ -409,9 +410,13 @@ class Bridge(object):
             self.command(protocol.route(incoming, self.roster, self.bot_username,
                                         addressed_only=False))
             return
-        if not self._addressed_to_me(incoming) and self._mentions_other_bot(incoming):
+        if not self._addressed_to_me(incoming):
+            # The owner's rule (2026-12-12): a bot answers only when he directs the
+            # message at it. In the group that means an @mention of this bot or a
+            # reply to it - not "nobody was named, so the leader speaks", and never a
+            # handoff to a teammate on its own.
             self.state.counters["ignored"] += 1
-            self.log("group_silent", chat_id=incoming.chat_id, reason="another bot",
+            self.log("group_silent", chat_id=incoming.chat_id, reason="not addressed",
                      agent=room["agent"])
             return
         self.log("routed", kind="group_leader", chat_id=incoming.chat_id,
@@ -428,8 +433,23 @@ class Bridge(object):
         return False
 
     def _leader_answer(self, incoming, text, in_group):
+        """The leader's turn: an answer, never a task.
+
+        The owner's rule (2026-12-12): nothing is handed to an agent unless he asks
+        for that agent himself, and the leader does not dispatch on its own. So the
+        only task this method can create is the one he named with an @handle; every
+        other message gets words back, including the address of the agent that would
+        do the work.
+        """
         chat_id = incoming.chat_id
         if not text.strip():
+            return
+        route = protocol.route(incoming, self.roster, self.bot_username,
+                               addressed_only=False)
+        if route.kind in (protocol.KIND_AGENT, protocol.KIND_FANOUT):
+            # He named the agent: that is his request, and it goes straight there.
+            for handle in route.agents:
+                self.dispatch(handle, route.text, incoming)
             return
         decision = self.leader.decide(text)
         if decision.action == "reply":
@@ -448,18 +468,23 @@ class Bridge(object):
                 out = decision.reply + "\n\n" + out
             self._say(chat_id, out, incoming.message_id)
             return
-        if not in_group:
-            self.dispatch(decision.agent, decision.prompt, incoming, skill=decision.skill)
-            return
+        # A dispatch decision is not taken: the work belongs to an agent, and only
+        # the owner can send it there.
+        self._point_at_agent(decision, chat_id, incoming.message_id)
+
+    def _point_at_agent(self, decision, chat_id, message_id, note=None):
+        """No dispatch: name the agent and say where the owner sends the task."""
+        name = self._agent_name(decision.agent)
         bot = self.agent_bots.get(str(decision.agent or "").lower())
-        if not bot:
-            self._say(chat_id, "%s — مفيش بوت ليه في الجروب لسه."
-                      % self._agent_name(decision.agent), incoming.message_id)
-            self.log("handoff_missing_bot", chat_id=chat_id, agent=decision.agent)
-            return
-        # Handing it over is one mention: the teammate's own bot picks it up.
-        self.log("handoff", chat_id=chat_id, agent=decision.agent, bot=bot)
-        self._say(chat_id, "@%s %s" % (bot, decision.prompt), incoming.message_id)
+        if bot:
+            where = "@%s في الجروب، أو في الشات الخاص بيه" % bot
+        else:
+            where = "في الشات الخاص بيه"
+        out = "المهمة دي بتاعة %s — ابعتها له بنفسك %s." % (name, where)
+        if note:
+            out = render.render_leader_fallback(note) + "\n\n" + out
+        self.log("no_dispatch", chat_id=chat_id, agent=decision.agent)
+        self._say(chat_id, out, message_id)
 
     def _wildcard_group_room(self):
         """The group room that answers in whichever group this bot is added to."""
@@ -501,11 +526,10 @@ class Bridge(object):
                 text = decision.reply + "\n\n" + text
             self._say(incoming.chat_id, text, incoming.message_id)
             return
-        # dispatch
-        if decision.note:
-            self._say(incoming.chat_id, render.render_leader_fallback(decision.note),
-                      incoming.message_id)
-        self.dispatch(decision.agent, decision.prompt, incoming, skill=decision.skill)
+        # A dispatch decision is not taken here either: the owner's rule is that a
+        # task reaches an agent only when he names it.
+        self._point_at_agent(decision, incoming.chat_id, incoming.message_id,
+                             note=decision.note)
 
     def _agent_name(self, handle):
         agent = self.roster.get(handle)
