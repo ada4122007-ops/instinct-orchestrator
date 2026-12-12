@@ -22,17 +22,24 @@ export class History {
   }
 
   async fetch(request) {
-    const stored = (await this.state.storage.get("msgs")) || [];
+    const msgs = (await this.state.storage.get("msgs")) || [];
+    const directives = (await this.state.storage.get("directives")) || [];
     if (request.method === "POST") {
       const item = await request.json();
-      // Six bots each see the same owner message: it goes in once.
-      const dup = stored.some((m) => m.mid && item.mid && m.mid === item.mid && m.who === item.who);
-      if (dup) return Response.json({ ok: true, count: stored.length });
-      const next = stored.concat([item]).slice(-40);
+      if (item.kind === "directive") {
+        const dup = directives.some((d) => d.mid === item.mid && d.target === item.target);
+        if (dup) return Response.json({ ok: true, directives: directives.length });
+        const next = directives.concat([item]).slice(-60);
+        await this.state.storage.put("directives", next);
+        return Response.json({ ok: true, directives: next.length });
+      }
+      const dup = msgs.some((m) => m.mid && item.mid && m.mid === item.mid && m.who === item.who);
+      if (dup) return Response.json({ ok: true, count: msgs.length });
+      const next = msgs.concat([item]).slice(-40);
       await this.state.storage.put("msgs", next);
       return Response.json({ ok: true, count: next.length });
     }
-    return Response.json(stored);
+    return Response.json({ msgs: msgs, directives: directives });
   }
 }
 
@@ -97,11 +104,11 @@ export default {
     //   - a group message that names a bot is for that bot alone;
     //   - a group message that names nobody is for everybody.
     const isPrivate = msg.chat && msg.chat.type === "private";
+    const named = namedAgents(text);
     let addressed;
     if (isPrivate) {
       addressed = true;
     } else {
-      const named = namedAgents(text);
       addressed = named.size ? named.has(cfg.handle) : true;
     }
     if (!addressed && !mentioned && !repliedTo) {
@@ -121,12 +128,15 @@ export default {
     const task = text.replace(new RegExp("@" + mine, "ig"), " ").replace(/\s+/g, " ").trim();
     if (!task) return ok();
 
-    const history = await readHistory(env, msg.chat.id);
+    const memory = await readMemory(env, msg.chat.id);
+    const history = memory.msgs;
+    const directive = detectDirective(text, named);
+    if (directive) await rememberDirective(env, msg.chat.id, directive);
     const started = Date.now();
     let answer;
     let sources = [];
     try {
-      const room = renderHistory(history);
+      const room = renderHistory(history) + renderDirectives(memory.directives, cfg.handle);
       if (cfg.search && env.TAVILY_API_KEY) {
         const found = await search(env, task);
         sources = found.sources;
@@ -156,16 +166,58 @@ async function historyStub(env, chatId) {
   return env.HISTORY.get(id);
 }
 
-async function readHistory(env, chatId) {
+async function readMemory(env, chatId) {
   try {
     const stub = await historyStub(env, chatId);
-    if (!stub) return [];
+    if (!stub) return { msgs: [], directives: [] };
     const r = await stub.fetch("https://history/", { method: "GET" });
     const doc = await r.json();
-    return Array.isArray(doc) ? doc : [];
+    if (Array.isArray(doc)) return { msgs: doc, directives: [] };
+    return { msgs: doc.msgs || [], directives: doc.directives || [] };
   } catch (e) {
-    return [];
+    return { msgs: [], directives: [] };
   }
+}
+
+async function rememberDirective(env, chatId, item) {
+  try {
+    const stub = await historyStub(env, chatId);
+    if (!stub) return;
+    await stub.fetch("https://history/", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(Object.assign({ kind: "directive" }, item)),
+    });
+  } catch (e) {
+    /* a lost directive must not cost the answer */
+  }
+}
+
+const DIRECTIVE = /من الآن|من دلوقتي|دايماً|دايمًا|دائماً|خليك|خلي ردودك|ردودك|ممنوع|لازم|قاعدة|اعتبرها|اتكلم|تكلم/;
+
+function detectDirective(text, named) {
+  if (!named || !named.size) return null;
+  if (!DIRECTIVE.test(String(text || ""))) return null;
+  const targets = [...named];
+  return {
+    text: String(text).slice(0, 600),
+    target: targets.length === 1 ? targets[0] : "all",
+    targets: targets,
+    ts: Date.now(),
+  };
+}
+
+function renderDirectives(directives, myHandle) {
+  if (!directives || !directives.length) return "";
+  const lines = directives.slice(-20).map((d) => {
+    const who = d.target === "all" ? "كل البوتات" : d.target;
+    const mine = d.target === "all" || d.target === myHandle;
+    return "- (" + who + ") " + String(d.text || "").slice(0, 300).replace(/\s+/g, " ") +
+      (mine ? "   <- ده توجيه ليك، التزم بيه" : "");
+  });
+  return "\n\nتوجيهات عبدالله الدائمة في الجروب (زي ما قالها، بالترتيب):\n" +
+    lines.join("\n") +
+    "\nالتزم بالتوجيهات اللي مكتوب جنبها إنها ليك، والباقي تعرفه كسياق.";
 }
 
 async function remember(env, chatId, item) {
