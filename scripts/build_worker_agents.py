@@ -25,6 +25,7 @@ USERNAMES = {
     "leader": "Instinctagent006_bot",
 }
 MODEL = "@cf/openai/gpt-oss-120b"
+FALLBACK = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
 
 
 def main():
@@ -42,6 +43,7 @@ def main():
             "username": username,
             "tokenEnv": handle.upper() + "_BOT_TOKEN",
             "model": MODEL,
+            "fallbackModel": FALLBACK,
             "soul": soul,
         }
     with open(OUT, "w", encoding="utf-8") as f:

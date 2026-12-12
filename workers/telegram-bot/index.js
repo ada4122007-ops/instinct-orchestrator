@@ -73,8 +73,36 @@ async function ask(env, cfg, task) {
     { role: "system", content: cfg.soul || "" },
     { role: "user", content: task },
   ];
-  const out = await env.AI.run(cfg.model, { messages });
-  return String(out.response || out.result || "").trim() || "مفيش رد من الموديل.";
+  let out = null;
+  for (const model of [cfg.model, cfg.fallbackModel].filter(Boolean)) {
+    try {
+      out = await env.AI.run(model, { messages });
+    } catch (e) {
+      out = { error: String(e && e.message ? e.message : e).slice(0, 200) };
+      continue;
+    }
+    const text = pickText(out);
+    if (text) return text;
+  }
+  const keys = out && typeof out === "object" ? Object.keys(out).join(",") : typeof out;
+  return "مفيش رد من الموديل (المفاتيح: " + keys + ").";
+}
+
+// Workers AI does not answer every model with the same shape: a plain text model
+// gives {response}, an OpenAI-compatible one gives {choices:[{message:{content}}]}.
+function pickText(out) {
+  if (!out) return "";
+  if (typeof out === "string") return out.trim();
+  const candidates = [
+    out.response,
+    out.text,
+    out.choices && out.choices[0] && out.choices[0].message && out.choices[0].message.content,
+    out.result && out.result.response,
+  ];
+  for (const c of candidates) {
+    if (typeof c === "string" && c.trim()) return c.trim();
+  }
+  return "";
 }
 
 async function send(env, cfg, chatId, text, replyTo) {
