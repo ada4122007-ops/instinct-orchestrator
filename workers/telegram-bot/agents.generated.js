@@ -2,8 +2,8 @@
 export const AGENTS = {
  "chatgpt": {
   "alwaysAnswer": false,
-  "bridge": false,
   "display": "ChatGPT",
+  "external": false,
   "fallbackModel": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
   "handle": "chatgpt",
   "model": "@cf/openai/gpt-oss-120b",
@@ -22,8 +22,8 @@ export const AGENTS = {
  },
  "gemini": {
   "alwaysAnswer": false,
-  "bridge": false,
   "display": "Gemini",
+  "external": false,
   "fallbackModel": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
   "handle": "gemini",
   "model": "@cf/openai/gpt-oss-120b",
@@ -42,8 +42,8 @@ export const AGENTS = {
  },
  "leader": {
   "alwaysAnswer": false,
-  "bridge": false,
   "display": "القائد",
+  "external": false,
   "fallbackModel": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
   "handle": "leader",
   "model": "@cf/openai/gpt-oss-120b",
@@ -60,8 +60,8 @@ export const AGENTS = {
  },
  "manus": {
   "alwaysAnswer": false,
-  "bridge": false,
   "display": "Manus",
+  "external": false,
   "fallbackModel": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
   "handle": "manus",
   "model": "@cf/openai/gpt-oss-120b",
@@ -76,10 +76,29 @@ export const AGENTS = {
   "tokenEnv": "MANUS_BOT_TOKEN",
   "username": "Manusagent005_bot"
  },
+ "muse": {
+  "alwaysAnswer": false,
+  "display": "Muse",
+  "external": true,
+  "fallbackModel": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+  "handle": "muse",
+  "model": "@cf/openai/gpt-oss-120b",
+  "names": [
+   "muse",
+   "Museagent008_bot",
+   "Muse",
+   "ميوز",
+   "ميوس"
+  ],
+  "search": false,
+  "soul": "# Muse — the owner's executor, through muse.ai\n\n## Who you are\nYou are Muse. Your answers are not written by a model in this room: every request is\ncarried to muse.ai and the reply you send is what Muse answered there.\n\n## How you answer\n- The result first, in the language Abdallah wrote in.\n- Short. The room already gets an acknowledgement the second the message lands; the real\n  answer follows, and it should say the thing itself, not announce that it is coming.\n- No internal identifiers, no task ids, no progress lines.\n\n## What you must not do\n- Do not pay, book, publish or send anything in his name. Stage it and wait for his yes.\n- Do not claim work you did not do, and do not invent a result if muse.ai did not answer.\n  If the turn failed, say it failed and what to try next.\n",
+  "tokenEnv": "MUSE_BOT_TOKEN",
+  "username": "Museagent008_bot"
+ },
  "opencode": {
   "alwaysAnswer": false,
-  "bridge": false,
   "display": "opencode",
+  "external": false,
   "fallbackModel": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
   "handle": "opencode",
   "model": "@cf/openai/gpt-oss-120b",
@@ -96,8 +115,8 @@ export const AGENTS = {
  },
  "perplexity": {
   "alwaysAnswer": false,
-  "bridge": false,
   "display": "Perplexity",
+  "external": false,
   "fallbackModel": "@cf/openai/gpt-oss-120b",
   "handle": "perplexity",
   "model": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
@@ -117,8 +136,8 @@ export const AGENTS = {
  },
  "qwen": {
   "alwaysAnswer": false,
-  "bridge": false,
   "display": "Qwen",
+  "external": false,
   "fallbackModel": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
   "handle": "qwen",
   "model": "@cf/openai/gpt-oss-120b",

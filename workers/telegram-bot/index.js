@@ -26,6 +26,7 @@ export class History {
     const directives = (await this.state.storage.get("directives")) || [];
     const joins = (await this.state.storage.get("joins")) || [];
     const pending = (await this.state.storage.get("pending")) || [];
+    const b2b = (await this.state.storage.get("b2b")) || [];
     if (request.method === "DELETE") {
       const body = await request.json().catch(() => ({}));
       const drop = new Set((body.mids || []).map(String));
@@ -41,6 +42,13 @@ export class History {
         const next = directives.concat([item]).slice(-60);
         await this.state.storage.put("directives", next);
         return Response.json({ ok: true, directives: next.length });
+      }
+      if (item.kind === "b2b") {
+        const cutoff = Date.now() - 15 * 60 * 1000;
+        const next = b2b.concat([{ ts: item.ts || Date.now(), from: item.from || "" }])
+          .filter((x) => x.ts >= cutoff).slice(-50);
+        await this.state.storage.put("b2b", next);
+        return Response.json({ ok: true, recent: next.length });
       }
       if (item.kind === "pending") {
         if (pending.some((q) => q.id === item.id)) return Response.json({ ok: true, pending: pending.length });
@@ -70,7 +78,7 @@ export class History {
       await this.state.storage.put("msgs", next);
       return Response.json({ ok: true, count: next.length });
     }
-    return Response.json({ msgs: msgs, directives: directives, joins: joins, pending: pending });
+    return Response.json({ msgs: msgs, directives: directives, joins: joins, pending: pending, b2b: b2b });
   }
 }
 
@@ -293,6 +301,12 @@ export default {
     //   - a message that mentions nobody is for everybody.
     const isPrivate = msg.chat && msg.chat.type === "private";
     const anyMention = mentions.length > 0 || named.size > 0;
+    if (cfg.external) {
+      // Muse runs its own follower on its own bot token. The Worker knows its name so a
+      // welcome names the right member, but it never answers for Muse.
+      return ok();
+    }
+
     if (cfg.bridge) {
       // Muse has no API: the message is queued for a real muse.ai turn and answered from
       // there. The ack goes out in the same second so the room is never left hanging.
@@ -348,9 +362,18 @@ export default {
       // Rule 3: one bot may reach another when the owner asked for it, and only by
       // naming it. A bot answering a bot's own message is a loop, not a conversation.
       const fromBot = msg.from.username && msg.from.username.toLowerCase();
-      const repliedToBot = msg.reply_to_message && msg.reply_to_message.from &&
-        msg.reply_to_message.from.is_bot === true;
-      if (fromBot === mine || !mentioned || repliedToBot) return ok();
+      if (fromBot === mine || !mentioned) return ok();
+      // Only the leader takes work from another bot, and only inside a budget: at most
+      // one turn every 20 seconds and six turns per topic in a quarter of an hour. The
+      // owner can stop it for good with «اقفل التواصل بين البوتات».
+      if (cfg.handle !== "leader") return ok();
+      const stopped = (memory.directives || []).some((d) => /اقفل التواصل|وقف التواصل/.test(String(d.text || "")));
+      if (stopped) return ok();
+      const recent = (memory.b2b || []).filter((x) => x.ts > Date.now() - 15 * 60 * 1000);
+      if (recent.length >= 6) return ok();
+      const last = recent[recent.length - 1];
+      if (last && Date.now() - last.ts < 20000) return ok();
+      await remember(env, msg.chat.id, { kind: "b2b", ts: Date.now(), from: fromBot || "bot" });
     }
 
     const task = text.replace(new RegExp("@" + mine, "ig"), " ").replace(/\s+/g, " ").trim();
@@ -392,6 +415,10 @@ export default {
       answer = "معلش، حصلت مشكلة مؤقتة. جرّب تاني بعد شوية.";
     }
     const ms = Date.now() - started;
+    if (!answer || !answer.trim()) {
+      if (isDry) return Response.json({ ok: true, agent: cfg.handle, ms: ms, answer: "", silent: true });
+      return ok();
+    }
     // ?dry=1 answers the caller instead of the chat: it is how the path is measured
     // and checked without putting a word in anybody's Telegram.
     if (url.searchParams.get("dry") === "1") {
@@ -428,10 +455,11 @@ async function readMemory(env, chatId) {
     if (!stub) return { msgs: [], directives: [] };
     const r = await stub.fetch("https://history/", { method: "GET" });
     const doc = await r.json();
-    if (Array.isArray(doc)) return { msgs: doc, directives: [], joins: [] };
-    return { msgs: doc.msgs || [], directives: doc.directives || [], joins: doc.joins || [] };
+    if (Array.isArray(doc)) return { msgs: doc, directives: [], joins: [], b2b: [] };
+    return { msgs: doc.msgs || [], directives: doc.directives || [], joins: doc.joins || [],
+             b2b: doc.b2b || [] };
   } catch (e) {
-    return { msgs: [], directives: [], joins: [] };
+    return { msgs: [], directives: [], joins: [], b2b: [] };
   }
 }
 
@@ -508,33 +536,19 @@ function renderHistory(history) {
 // follow-up question), which is exactly what went wrong on 2026-12-12.
 const ROOM_RULES =
   "\n\n## الجروب\n" +
-  "دي محادثة جروب: عبدالله صاحب الشغل، ومعاه انت وبوتات تانية بترد في نفس الجروب.\n" +
-  "- اقرا اللي قبلك بالترتيب وكمّل نفس الموضوع. لو رسالته استكمال لسؤال سابق (زي «وأنت يا ChatGPT» " +
-  "أو «طب وأنت؟») فجاوب على نفس السؤال عن نفسك، وماتحولش الرد لتحية.\n" +
-  "- متكررش اللي بوت تاني قاله، ومتبعتش أكتر من رد واحد على الرسالة.\n" +
-  "- ردك على آخر رسالة من عبدالله بس، بجمل قصيرة، بالعربي المصري اللي بيكتب بيه.\n" +
-  "\n## افهم الموقف قبل ما ترد\n" +
-  "- حدد مين موضوع الرسالة. اللي كتب الرسالة مش بالضرورة هو اللي بيتكلموا عنه: " +
-  "«رحّبوا بالعضو الجديد» موضوعها العضو الجديد، مش عبدالله.\n" +
-  "- حدد دورك انت في الموقف. العضو الجديد ميرحبش بنفسه، واللي بيتكلموا عنه ميتكررش عليه الرد، " +
-  "واللي اتشكر ميردش على الشكر بشرح طويل.\n" +
-  "- الأوامر العامة بتتفهم بنيّتها مش بحرفها. «رحّبوا بفلان» = رحّب انت بفلان. " +
-  "«خلّوا فلان يعمل كذا» = فلان هو اللي يعمل، والباقي ميتدخلش.\n" +
-  "- لو الرسالة بتتكلم عن حد تالت، متعملش رد أو quote على رسالة عبدالله، عشان ميتفهمش إنك بترد عليه هو.\n" +
-  "\n## المواقف المتكررة\n" +
-  "- ترحيب أو توديع لعضو أو بوت: سطر واحد للعضو باسمه ومنشن يوزرنيمه. العضو نفسه مايردّش. " +
-  "مفيش بحث ومفيش مصادر.\n" +
-  "- حد شكرك: «العفو» أو سطر قصير. الشرح الطويل هنا غلط.\n" +
-  "- سؤال عام: جاوب اللي اتسأل، سطر أو اتنين.\n" +
-  "- أمر بصيغة جماعية («كل واحد يقول رأيه»): قول رأيك انت، مختصر.\n" +
-  "- طلب من حد تاني يعمل حاجة: سيبها للي اتعمل له الطلب.\n" +
-  "- لو الطلب مش واضح، اسأل سؤال واحد قصير. ممنوع ترد بـ«حاضر» أو «هنعمل» أو «تمام» على " +
-  "طلب مش فاهمه: ده وعد بحاجة مش هتعملها.\n" +
-  "\n## مثال\n" +
-  "عبدالله كتب «Gemini إيه وظيفتك؟» فـGemini رد بإنه مساعد عام، وبعدها كتب «وأنت يا ChatGPT». " +
-  "الرد الصح إن ChatGPT يقول وظيفته هو، مش «أنا بخير».\n" +
-  "وعبدالله كتب «رحّبوا بالعضو الجديد @Qwenagent007_bot»: Qwen ميردش خالص، والباقي يقولوله " +
-  "«أهلاً وسهلاً @Qwenagent007_bot»، مش «أهلاً يا عبدالله».";
+  "جروب فيه عبدالله (صاحب الشغل) وانت وبوتات تانية.\n" +
+  "- اقرا اللي قبلك وكمّل نفس الموضوع؛ لو رسالته استكمال لسؤال سابق جاوب على نفس السؤال عن نفسك.\n" +
+  "- متكررش كلام بوت تاني، ورد واحد بس، بجمل قصيرة، بالعربي المصري.\n" +
+  "\n## افهم الموقف\n" +
+  "- حدد مين موضوع الرسالة: اللي كتب مش بالضرورة هو اللي بيتكلموا عنه.\n" +
+  "- حدد دورك: العضو الجديد ميرحبش بنفسه، واللي بيتكلموا عنه ميتكررش عليه الرد.\n" +
+  "- الأوامر بنيّتها: «رحّبوا بفلان» = رحّب انت بفلان. «خلّوا فلان يعمل كذا» = فلان يعمل.\n" +
+  "- لو الرسالة عن حد تالت: مفيش quote لرسالة عبدالله.\n" +
+  "\n## المواقف\n" +
+  "- ترحيب/توديع لعضو: سطر واحد باسمه ومنشن يوزرنيمه، بدون بحث ومصادر. العضو نفسه مايردّش.\n" +
+  "- حد شكرك: «العفو». سؤال عام: سطر أو اتنين. أمر جماعي: رأيك انت بس.\n" +
+  "- طلب مش واضح: سؤال واحد قصير، وممنوع «حاضر/هنعمل» على حاجة مش فاهمها.\n" +
+  "- طلب من حد تاني يعمل حاجة: سيبها ليه.\n";
 
 function buildTurns(cfg, opts) {
   const rules = renderDirectives(opts.directives, cfg.handle);
@@ -544,10 +558,10 @@ function buildTurns(cfg, opts) {
   const turns = [{ role: "system", content: who + (cfg.soul || "") + ROOM_RULES + rules }];
   const recent = (opts.history || [])
     .filter((m) => !(m.who === "owner" && m.mid && opts.currentMid && m.mid === opts.currentMid))
-    .slice(-24);
+    .slice(-8);
   let prevOwner = "";
   for (const m of recent) {
-    const text = String(m.text || "").slice(0, 500).replace(/\s+/g, " ").trim();
+    const text = String(m.text || "").slice(0, 180).replace(/\s+/g, " ").trim();
     if (!text) continue;
     if (m.who === "owner") {
       prevOwner = text;
@@ -601,10 +615,30 @@ async function groq(env, messages) {
         temperature: 0.6,
       }),
     });
+    if (r.status === 429) {
+      await new Promise((res) => setTimeout(res, 1500));
+      return groq(env, messages);
+    }
     if (!r.ok) return "";
     const d = await r.json();
     const choice = d && d.choices && d.choices[0];
-    return clean(choice && choice.message && choice.message.content);
+    const text = clean(choice && choice.message && choice.message.content);
+    if (text) return text;
+    // An empty completion happens; ask once more, plainly, before giving up on the turn.
+    const retry = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer " + key },
+      body: JSON.stringify({
+        model: env.GROQ_MODEL || "qwen/qwen3.8-27b",
+        messages: messages.concat([{ role: "user", content: "اكتب ردك دلوقتي في سطر أو سطرين." }]),
+        max_tokens: 900,
+        temperature: 0.8,
+      }),
+    });
+    if (!retry.ok) return "";
+    const d2 = await retry.json();
+    const c2 = d2 && d2.choices && d2.choices[0];
+    return clean(c2 && c2.message && c2.message.content);
   } catch (e) {
     return "";
   }
@@ -627,9 +661,9 @@ async function ask(env, cfg, opts) {
   }
   const alt = await groq(env, messages);
   if (alt) return alt;
-  // Nothing technical goes into the room: a person reads these.
+  // No provider answered: stay silent. A filler line in the room is worse than nothing.
   console.log("model failed", JSON.stringify(out).slice(0, 300));
-  return "معلش، مش قادر أجيب رد دلوقتي. جرّب تاني بعد شوية.";
+  return "";
 }
 
 // Workers AI does not answer every model with the same shape: a plain text model

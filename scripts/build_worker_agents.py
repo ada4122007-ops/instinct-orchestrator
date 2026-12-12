@@ -24,6 +24,7 @@ USERNAMES = {
     "opencode": "Opencode004_bot",
     "leader": "Instinctagent006_bot",
     "qwen": "Qwenagent007_bot",
+    "muse": "Museagent008_bot",
 }
 MODEL = "@cf/openai/gpt-oss-120b"
 FALLBACK = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
@@ -50,7 +51,9 @@ def main():
             "names": names,
             # Muse answers from muse.ai through the cloud browser, not from a model:
             # the Worker queues the message and the bridge posts the real reply.
-            "bridge": handle == "muse",
+            # Muse answers from its own follower on its own bot: the Worker knows it by
+            # name so routing and welcomes are right, and stays out of its way.
+            "external": handle == "muse",
             # The researcher's work needs pages it actually read.
             "search": handle == "perplexity",
             # The owner's rule (2026-12-12 10:35): a group message that names nobody
