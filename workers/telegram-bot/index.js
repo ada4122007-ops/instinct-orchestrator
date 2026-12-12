@@ -286,7 +286,8 @@ export default {
       return ok();
     }
     if (!msg || !msg.text) return ok();
-    if (msg.from && msg.from.is_bot) return ok();
+    // A bot's message is not dropped here: the leader may take one that names it, and
+    // every other bot ignores it in the routing block below.
 
     const mine = cfg.username.toLowerCase();
     const text = msg.text;
@@ -362,7 +363,7 @@ export default {
       // Rule 3: one bot may reach another when the owner asked for it, and only by
       // naming it. A bot answering a bot's own message is a loop, not a conversation.
       const fromBot = msg.from.username && msg.from.username.toLowerCase();
-      if (fromBot === mine || !mentioned) return ok();
+      if (fromBot === mine || !anyMention) return ok();
       // Only the leader takes work from another bot, and only inside a budget: at most
       // one turn every 20 seconds and six turns per topic in a quarter of an hour. The
       // owner can stop it for good with «اقفل التواصل بين البوتات».
