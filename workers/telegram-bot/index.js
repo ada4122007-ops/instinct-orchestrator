@@ -52,6 +52,25 @@ for (const [handle, cfg] of Object.entries(AGENTS)) {
   }
 }
 
+// Every @username in the message: from Telegram's own entities, and from the text
+// itself, because a username typed by hand arrives as plain words.
+function collectMentions(msg) {
+  const found = new Set();
+  const text = String(msg.text || "");
+  for (const e of msg.entities || []) {
+    if (e.type === "mention" && text.slice(e.offset, e.offset + e.length).startsWith("@")) {
+      found.add(text.slice(e.offset + 1, e.offset + e.length).toLowerCase());
+    }
+    if (e.type === "text_mention" && e.user && e.user.username) {
+      found.add(String(e.user.username).toLowerCase());
+    }
+  }
+  const re = /@([A-Za-z0-9_]{3,32})/g;
+  let m;
+  while ((m = re.exec(text)) !== null) found.add(m[1].toLowerCase());
+  return [...found];
+}
+
 function namedAgents(text) {
   const haystack = String(text || "").toLowerCase();
   const found = new Set();
@@ -93,29 +112,27 @@ export default {
 
     const mine = cfg.username.toLowerCase();
     const text = msg.text;
-    const mentioned = text.toLowerCase().includes("@" + mine);
-    const repliedTo =
-      msg.reply_to_message &&
-      msg.reply_to_message.from &&
-      String(msg.reply_to_message.from.username || "").toLowerCase() === mine;
-
-    // The owner's routing rule (2026-12-12 10:35), applied to every bot:
-    //   - a private chat is addressed to this bot;
-    //   - a group message that names a bot is for that bot alone;
-    //   - a group message that names nobody is for everybody.
-    const isPrivate = msg.chat && msg.chat.type === "private";
+    const mentions = collectMentions(msg);
     const named = namedAgents(text);
+
+    // The owner's routing rule (2026-12-12), applied to every bot:
+    //   - a private chat is addressed to this bot;
+    //   - a message that mentions any bot - by @username, by a username typed by
+    //     hand, or by an agent's name in the text - is for that bot alone, and the
+    //     "everybody answers" rule is off for it;
+    //   - a message that mentions nobody is for everybody.
+    const isPrivate = msg.chat && msg.chat.type === "private";
+    const anyMention = mentions.length > 0 || named.size > 0;
     let addressed;
     if (isPrivate) {
       addressed = true;
+    } else if (anyMention) {
+      addressed = mentions.includes(mine) || named.has(cfg.handle);
     } else {
-      addressed = named.size ? named.has(cfg.handle) : true;
+      addressed = true;
     }
-    if (!addressed && !mentioned && !repliedTo) {
-      await remember(env, msg.chat.id, { who: "owner", text: text, ts: Date.now(), mid: msg.message_id });
-      return ok();
-    }
-    await remember(env, msg.chat.id, { who: "owner", text: text, ts: Date.now(), mid: msg.message_id });
+    if (!addressed) return ok();
+
     if (msg.from && msg.from.is_bot) {
       // Rule 3: one bot may reach another when the owner asked for it, and only by
       // naming it. A bot answering a bot's own message is a loop, not a conversation.
