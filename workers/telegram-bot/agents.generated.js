@@ -86,9 +86,9 @@ export const AGENTS = {
  },
  "perplexity": {
   "alwaysAnswer": false,
-  "fallbackModel": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+  "fallbackModel": "@cf/openai/gpt-oss-120b",
   "handle": "perplexity",
-  "model": "@cf/openai/gpt-oss-120b",
+  "model": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
   "names": [
    "perplexity",
    "Perplexityagent003_bot",

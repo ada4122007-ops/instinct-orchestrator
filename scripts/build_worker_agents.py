@@ -53,8 +53,10 @@ def main():
             "alwaysAnswer": False,
             "username": username,
             "tokenEnv": handle.upper() + "_BOT_TOKEN",
-            "model": MODEL,
-            "fallbackModel": FALLBACK,
+            # The researcher writes from the search results it is handed; the bigger
+            # model tends to answer "we need to browse" instead of reading them.
+            "model": FALLBACK if handle == "perplexity" else MODEL,
+            "fallbackModel": MODEL if handle == "perplexity" else FALLBACK,
             "soul": soul,
         }
     with open(OUT, "w", encoding="utf-8") as f:
