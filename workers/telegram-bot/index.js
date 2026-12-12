@@ -52,8 +52,15 @@ export default {
 
     const started = Date.now();
     let answer;
+    let sources = [];
     try {
-      answer = await ask(env, cfg, task);
+      if (cfg.search && env.TAVILY_API_KEY) {
+        const found = await search(env, task);
+        sources = found.sources;
+        answer = await ask(env, cfg, task, found.context);
+      } else {
+        answer = await ask(env, cfg, task);
+      }
     } catch (e) {
       answer = "حصلت مشكلة في الموديل: " + String(e && e.message ? e.message : e).slice(0, 200);
     }
@@ -61,17 +68,18 @@ export default {
     // ?dry=1 answers the caller instead of the chat: it is how the path is measured
     // and checked without putting a word in anybody's Telegram.
     if (url.searchParams.get("dry") === "1") {
-      return Response.json({ ok: true, agent: cfg.handle, ms: ms, answer: answer });
+      return Response.json({ ok: true, agent: cfg.handle, ms: ms, answer: answer,
+                             sources: sources });
     }
     await send(env, cfg, msg.chat.id, answer, msg.message_id);
     return ok();
   },
 };
 
-async function ask(env, cfg, task) {
+async function ask(env, cfg, task, context) {
   const messages = [
     { role: "system", content: cfg.soul || "" },
-    { role: "user", content: task },
+    { role: "user", content: context ? context + "\n\n---\n\nالسؤال:\n" + task : task },
   ];
   let out = null;
   for (const model of [cfg.model, cfg.fallbackModel].filter(Boolean)) {
@@ -103,6 +111,44 @@ function pickText(out) {
     if (typeof c === "string" && c.trim()) return c.trim();
   }
   return "";
+}
+
+// A real search, so "sources" means pages that were actually opened. Tavily returns
+// the pages it read and a short answer; only those URLs are offered to the model, and
+// a failure here is said out loud rather than papered over with remembered facts.
+async function search(env, task) {
+  const key = env.TAVILY_API_KEY;
+  if (!key) return { sources: [], context: "" };
+  let doc;
+  try {
+    const r = await fetch("https://api.tavily.com/search", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        api_key: key,
+        query: task,
+        search_depth: "basic",
+        max_results: 5,
+        include_answer: true,
+      }),
+    });
+    if (!r.ok) throw new Error("search " + r.status);
+    doc = await r.json();
+  } catch (e) {
+    return { sources: [], context: "SEARCH FAILED: " + String(e && e.message ? e.message : e).slice(0, 120) };
+  }
+  const results = (doc && doc.results) || [];
+  const sources = results.map((x) => ({ title: x.title, url: x.url })).filter((x) => x.url);
+  const lines = [];
+  if (doc && doc.answer) lines.push("خلاصة البحث: " + doc.answer);
+  for (const x of results) {
+    lines.push("- " + (x.title || "") + " (" + x.url + "): " + String(x.content || "").slice(0, 500));
+  }
+  if (!lines.length) return { sources: [], context: "SEARCH RETURNED NOTHING." };
+  return {
+    sources: sources,
+    context: "نتائج بحث حقيقية اتقرأت دلوقتي. استخدم بس الروابط اللي هنا كمصادر:\n" + lines.join("\n"),
+  };
 }
 
 async function send(env, cfg, chatId, text, replyTo) {

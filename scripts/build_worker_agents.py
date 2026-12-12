@@ -40,6 +40,8 @@ def main():
         soul = open(soul_path, encoding="utf-8").read() if os.path.exists(soul_path) else ""
         agents[handle] = {
             "handle": handle,
+            # The researcher's work needs pages it actually read.
+            "search": handle == "perplexity",
             "username": username,
             "tokenEnv": handle.upper() + "_BOT_TOKEN",
             "model": MODEL,
