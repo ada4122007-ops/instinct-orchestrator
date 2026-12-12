@@ -42,6 +42,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Who is this bot
+        id: who
         run: |
           set -eu
           python3 - <<'PY'
@@ -50,13 +51,20 @@ jobs:
           token = os.environ.get("TG_" + agent.upper()) or ""
           if not token:
               print("%s has no bot token secret yet; nothing to ask." % agent)
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+                  f.write("have=no\n")
               raise SystemExit(0)
           with urllib.request.urlopen(
                   "https://api.telegram.org/bot%s/getMe" % token, timeout=20) as r:
               me = json.loads(r.read().decode())["result"]
           print("%s  @%s  id=%s  token ok" % (agent, me.get("username"), me.get("id")))
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write("have=yes\n")
           PY
       - name: How a direct message to it routes
+        # Nothing to route until the token is in the repo: the identity step above
+        # says so and this one stays out of the way.
+        if: steps.who.outputs.have == 'yes'
         run: |
           set -eu
           DIR="$RUNNER_TEMP/room"
