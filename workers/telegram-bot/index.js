@@ -204,6 +204,26 @@ export default {
       });
       return new Response(await r.text(), { headers: { "content-type": "application/json" } });
     }
+    if (agent === "_health") {
+      if (!env.WEBHOOK_SECRET || secret !== env.WEBHOOK_SECRET) {
+        return new Response("forbidden", { status: 403 });
+      }
+      const tiny = [{ role: "user", content: "قل: تمام" }];
+      const out = { workers_ai: "unknown", groq: "unknown", detail: {} };
+      try {
+        const r = await env.AI.run("@cf/openai/gpt-oss-120b", { messages: tiny, max_tokens: 16 });
+        out.workers_ai = pickText(r) ? "ok" : "empty";
+        if (!pickText(r)) out.detail.ai = JSON.stringify(r).slice(0, 200);
+      } catch (e) {
+        out.workers_ai = "fail";
+        out.detail.ai = String(e && e.message ? e.message : e).slice(0, 200);
+      }
+      const g = await groq(env, tiny);
+      out.groq = g ? "ok" : "fail";
+      if (!g) out.detail.groq = "no answer";
+      out.ok = out.workers_ai === "ok" || out.groq === "ok";
+      return Response.json(out);
+    }
     if (agent === "_muse") {
       // The bridge: what is waiting for a browser turn, and the answer coming back.
       if (!env.MUSE_BRIDGE_SECRET || secret !== env.MUSE_BRIDGE_SECRET) {
@@ -368,7 +388,8 @@ export default {
         newMemberUsername: newMember ? newMember.username : "",
       });
     } catch (e) {
-      answer = "حصلت مشكلة في الموديل: " + String(e && e.message ? e.message : e).slice(0, 200);
+      console.log("answer failed", String(e && e.message ? e.message : e).slice(0, 200));
+      answer = "معلش، حصلت مشكلة مؤقتة. جرّب تاني بعد شوية.";
     }
     const ms = Date.now() - started;
     // ?dry=1 answers the caller instead of the chat: it is how the path is measured
@@ -563,6 +584,32 @@ function buildTurns(cfg, opts) {
   return [head].concat(folded, [{ role: "user", content: last.content + "\n\n" + tail }]);
 }
 
+// Workers AI has a daily free allocation, and a room of seven bots can spend it before
+// the day is out: then every model call fails and the room goes silent. Groq answers the
+// same chat turns, so it is the second leg, not a different agent.
+async function groq(env, messages) {
+  const key = env.GROQ_API_KEY;
+  if (!key) return "";
+  try {
+    const r = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer " + key },
+      body: JSON.stringify({
+        model: env.GROQ_MODEL || "qwen/qwen3.8-27b",
+        messages: messages,
+        max_tokens: 900,
+        temperature: 0.6,
+      }),
+    });
+    if (!r.ok) return "";
+    const d = await r.json();
+    const choice = d && d.choices && d.choices[0];
+    return clean(choice && choice.message && choice.message.content);
+  } catch (e) {
+    return "";
+  }
+}
+
 async function ask(env, cfg, opts) {
   const messages = buildTurns(cfg, opts);
   let out = null;
@@ -578,8 +625,11 @@ async function ask(env, cfg, opts) {
     const text = pickText(out);
     if (text) return text;
   }
-  const keys = out && typeof out === "object" ? Object.keys(out).join(",") : typeof out;
-  return "مفيش رد من الموديل (المفاتيح: " + keys + ").";
+  const alt = await groq(env, messages);
+  if (alt) return alt;
+  // Nothing technical goes into the room: a person reads these.
+  console.log("model failed", JSON.stringify(out).slice(0, 300));
+  return "معلش، مش قادر أجيب رد دلوقتي. جرّب تاني بعد شوية.";
 }
 
 // Workers AI does not answer every model with the same shape: a plain text model
