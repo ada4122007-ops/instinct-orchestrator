@@ -45,6 +45,8 @@ def main():
                 names.append(extra)
         agents[handle] = {
             "handle": handle,
+            # The name it answers to, and the name it gives when asked who it is.
+            "display": entry.get("name") or handle,
             "names": names,
             # The researcher's work needs pages it actually read.
             "search": handle == "perplexity",

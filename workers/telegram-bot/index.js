@@ -24,6 +24,13 @@ export class History {
   async fetch(request) {
     const msgs = (await this.state.storage.get("msgs")) || [];
     const directives = (await this.state.storage.get("directives")) || [];
+    if (request.method === "DELETE") {
+      const body = await request.json().catch(() => ({}));
+      const drop = new Set((body.mids || []).map(String));
+      const kept = msgs.filter((m) => !drop.has(String(m.mid)));
+      await this.state.storage.put("msgs", kept);
+      return Response.json({ ok: true, removed: msgs.length - kept.length, count: kept.length });
+    }
     if (request.method === "POST") {
       const item = await request.json();
       if (item.kind === "directive") {
@@ -45,11 +52,51 @@ export class History {
 
 // Every word that can name an agent: its handle, its display name, its aliases and
 // its bot username. "جيميناي" and "@Geminiagent001_bot" both point at gemini.
+const BY_USERNAME = {};
 const NAMED = [];
 for (const [handle, cfg] of Object.entries(AGENTS)) {
   for (const name of cfg.names || [handle]) {
     NAMED.push([String(name).toLowerCase(), handle]);
   }
+  if (cfg.username) BY_USERNAME[String(cfg.username).toLowerCase()] = handle;
+}
+
+// "رحّبوا بالعضو الجديد @Qwenagent007_bot" is not a message to Qwen: Qwen is what the
+// room is being asked to welcome. Read as an ordinary mention it made Qwen the only
+// answerer, and it made the greeting come from the member himself (owner's bug report,
+// 2026-12-12 11:34). A welcome names one bot and asks the others to greet it.
+const WELCOME_WORDS = /(رحّب|رحبوا|رحب|ترحيب|عضو جديد|عضو معانا|انضم|انضمت|ضيف جديد|welcome)/i;
+const FAREWELL_WORDS = /(ودّع|ودعوا|وداع|باي|bye|الى اللقاء|إلى اللقاء)/i;
+const THANKS_WORDS = /(شكرا|شكرًا|شكراً|متشكر|thanks|thank you)/i;
+
+// The member a welcome or a farewell is about. Read as an ordinary mention, a greeting
+// to a new member made that member answer for himself and made everybody else greet
+// Abdallah instead (owner's bug report, 2026-12-12 11:34).
+function mentionedAgent(mentions, named) {
+  const handles = new Set();
+  for (const u of mentions) {
+    const h = BY_USERNAME[String(u).toLowerCase()];
+    if (h) handles.add(h);
+  }
+  for (const h of named) handles.add(h);
+  return handles.size === 1 ? [...handles][0] : "";
+}
+
+// "وأنت؟" / "طب وأنت؟" / "وانت يا ChatGPT؟" - a question that only makes sense as a
+// continuation of the one before it.
+function isFollowUp(text) {
+  const t = String(text || "").replace(/[\s؟?!.،]+$/g, "").trim();
+  if (!t) return false;
+  if (/^(طب|طيب|و)?\s*(و?أنت|و?انت|و?انتو|و?أنتم)$/i.test(t)) return true;
+  return t.split(/\s+/).length <= 4 && /(و?أنت|و?انت)\b/.test(t);
+}
+
+function situationOf(text, mentions, named) {
+  const t = String(text || "");
+  if (WELCOME_WORDS.test(t)) return { kind: "welcome", target: mentionedAgent(mentions, named) };
+  if (FAREWELL_WORDS.test(t)) return { kind: "farewell", target: mentionedAgent(mentions, named) };
+  if (THANKS_WORDS.test(t)) return { kind: "thanks", target: mentionedAgent(mentions, named) };
+  return { kind: "talk", target: "" };
 }
 
 // Every @username in the message: from Telegram's own entities, and from the text
@@ -94,6 +141,23 @@ export default {
       return new Response("not found", { status: 404 });
     }
     const [, agent, secret] = parts;
+    if (agent === "_history") {
+      // Read or clean the room's memory: a test that wrote into it must be able to
+      // take its words back out. Same path secret as the bots.
+      if (!env.WEBHOOK_SECRET || secret !== env.WEBHOOK_SECRET) {
+        return new Response("forbidden", { status: 403 });
+      }
+      const chat = url.searchParams.get("chat");
+      if (!chat) return new Response("need chat", { status: 400 });
+      const stub = await historyStub(env, chat);
+      if (!stub) return new Response("no memory", { status: 503 });
+      const r = await stub.fetch("https://history/" + (request.method === "DELETE" ? "?drop=1" : ""), {
+        method: request.method,
+        headers: { "content-type": "application/json" },
+        body: request.method === "DELETE" ? await request.text() : undefined,
+      });
+      return new Response(await r.text(), { headers: { "content-type": "application/json" } });
+    }
     const cfg = AGENTS[agent];
     if (!cfg) return new Response("unknown agent", { status: 404 });
     if (!env.WEBHOOK_SECRET || secret !== env.WEBHOOK_SECRET) {
@@ -123,11 +187,29 @@ export default {
     //   - a message that mentions nobody is for everybody.
     const isPrivate = msg.chat && msg.chat.type === "private";
     const anyMention = mentions.length > 0 || named.size > 0;
+    const memory = await readMemory(env, msg.chat.id);
+    const lastSpeaker = [...(memory.msgs || [])].reverse()
+      .find((m) => m.who && m.who !== "owner");
+    const situation = situationOf(text, mentions, named);
+    const welcome = situation.target && (situation.kind === "welcome" || situation.kind === "farewell")
+      ? situation.target : "";
     let addressed;
     if (isPrivate) {
       addressed = true;
+    } else if (welcome) {
+      // the member a welcome or farewell is about stays out of it; everybody else speaks
+      addressed = cfg.handle !== welcome;
     } else if (anyMention) {
       addressed = mentions.includes(mine) || named.has(cfg.handle);
+    } else if ((situation.kind === "farewell" || situation.kind === "thanks") && !situation.target) {
+      // thanks or goodbye aimed at the whole room: seven identical replies is noise, so
+      // one voice answers for the room and the rest stay out of it.
+      addressed = cfg.handle === "leader";
+    } else if (situation.kind === "thanks" && situation.target) {
+      addressed = cfg.handle === situation.target;
+    } else if (isFollowUp(text) && lastSpeaker && AGENTS[lastSpeaker.who]) {
+      // "طب وأنت؟" with nobody named is aimed at whoever just answered, not at the room.
+      addressed = cfg.handle === lastSpeaker.who;
     } else {
       addressed = true;
     }
@@ -145,12 +227,13 @@ export default {
     const task = text.replace(new RegExp("@" + mine, "ig"), " ").replace(/\s+/g, " ").trim();
     if (!task) return ok();
 
-    const memory = await readMemory(env, msg.chat.id);
     const history = memory.msgs;
     // The owner's own words belong in the shared memory. Without them the room only
     // remembers answers, and "وأنت يا ChatGPT" arrives with no question in front of it.
     // Every bot's webhook gets the same message; the object keeps one copy per mid.
-    if (!(msg.from && msg.from.is_bot)) {
+    const isDry = url.searchParams.get("dry") === "1";
+    const dryWrites = isDry && url.searchParams.get("mem") === "1";
+    if (!(msg.from && msg.from.is_bot) && (!isDry || dryWrites)) {
       await remember(env, msg.chat.id, {
         who: "owner", text: text.slice(0, 600), ts: Date.now(), mid: msg.message_id,
       });
@@ -161,7 +244,8 @@ export default {
     let answer;
     let sources = [];
     try {
-      const found = cfg.search && env.TAVILY_API_KEY ? await search(env, task) : null;
+      // A greeting is not a research question: searching it returned study-time advice.
+      const found = cfg.search && env.TAVILY_API_KEY && !welcome ? await search(env, task) : null;
       if (found) sources = found.sources;
       answer = await ask(env, cfg, {
         task: task,
@@ -169,6 +253,7 @@ export default {
         history: history,
         directives: memory.directives,
         currentMid: msg.message_id,
+        situation: situation,
       });
     } catch (e) {
       answer = "حصلت مشكلة في الموديل: " + String(e && e.message ? e.message : e).slice(0, 200);
@@ -182,9 +267,11 @@ export default {
       }
       return Response.json({ ok: true, agent: cfg.handle, ms: ms, answer: answer,
                              sources: sources, hist: (history || []).length,
-                             sample: (history || []).slice(-4).map((m) => m.who + ": " + String(m.text || "").slice(0, 50)) });
+                             sample: (history || []).slice(-4).map((m) => m.who + ": " + String(m.text || "").slice(0, 50)),
+                             situation: situation.kind, welcome: welcome, quotes_owner: !welcome });
     }
-    await send(env, cfg, msg.chat.id, answer, msg.message_id);
+    // Quoting the owner's message while greeting someone else reads as greeting him.
+    await send(env, cfg, msg.chat.id, answer, welcome ? null : msg.message_id);
     await remember(env, msg.chat.id, { who: cfg.handle, text: answer, ts: Date.now(), mid: msg.message_id });
     return ok();
   },
@@ -282,24 +369,40 @@ function renderHistory(history) {
 // follow-up question), which is exactly what went wrong on 2026-12-12.
 const ROOM_RULES =
   "\n\n## الجروب\n" +
-  "دي محادثة جروب: عبدالله صاحب الشغل، ومعاه انت وبوتات تانية بترد في نفس الجروب. " +
-  "الرسايل اللي قبليها هي اللي اتقالت فعلًا بالترتيب، وكل رسالة مكتوب قبلها مين قالها.\n" +
-  "- كمّل نفس الموضوع اللي بيتكلموا فيه. لو رسالته استكمال لسؤال سابق (زي «وأنت يا ChatGPT» " +
-  "أو «طب وأنت؟» بعد ما حد سأل بوت تاني)، فجاوب على نفس السؤال عن نفسك انت، " +
-  "وماتحولش الرد لتحية أو «أنا بخير».\n" +
-  "- متكررش اللي بوت تاني قاله. زوّد اللي ناقص أو صحّح.\n" +
-  "- ردك يكون على آخر رسالة من عبدالله بس، بجمل قصيرة، بالعربي المصري اللي بيكتب بيه.\n\n" +
-  "## مثال على اللي مطلوب\n" +
-  "عبدالله كتب «Gemini إيه وظيفتك؟» وGemini رد بإنه مساعد عام. بعدها كتب «وأنت يا ChatGPT». " +
-  "الرد الصح هنا إن ChatGPT يقول وظيفته هو (الكتابة والتخطيط)، مش «أنا بخير». " +
-  "ونفس الحكاية لو كتب «طب وأنت؟» بعد سؤال لبوت تاني: يجاوب على نفس السؤال.\n" +
-  "استكمال زي «وأنت؟» أو «طب وأنت يا فلان» معناه: نفس السؤال اللي اتسأل قبلك، بس ليك انت.\n" +
-  "- لو السؤال عنك انت (مين انت، وظيفتك، دورك)، جاوب من وصفك المكتوب فوق في أول التعليمات دي، " +
-  "وماتنقلش وصف بوت تاني اتقال في المحادثة.";
+  "دي محادثة جروب: عبدالله صاحب الشغل، ومعاه انت وبوتات تانية بترد في نفس الجروب.\n" +
+  "- اقرا اللي قبلك بالترتيب وكمّل نفس الموضوع. لو رسالته استكمال لسؤال سابق (زي «وأنت يا ChatGPT» " +
+  "أو «طب وأنت؟») فجاوب على نفس السؤال عن نفسك، وماتحولش الرد لتحية.\n" +
+  "- متكررش اللي بوت تاني قاله، ومتبعتش أكتر من رد واحد على الرسالة.\n" +
+  "- ردك على آخر رسالة من عبدالله بس، بجمل قصيرة، بالعربي المصري اللي بيكتب بيه.\n" +
+  "\n## افهم الموقف قبل ما ترد\n" +
+  "- حدد مين موضوع الرسالة. اللي كتب الرسالة مش بالضرورة هو اللي بيتكلموا عنه: " +
+  "«رحّبوا بالعضو الجديد» موضوعها العضو الجديد، مش عبدالله.\n" +
+  "- حدد دورك انت في الموقف. العضو الجديد ميرحبش بنفسه، واللي بيتكلموا عنه ميتكررش عليه الرد، " +
+  "واللي اتشكر ميردش على الشكر بشرح طويل.\n" +
+  "- الأوامر العامة بتتفهم بنيّتها مش بحرفها. «رحّبوا بفلان» = رحّب انت بفلان. " +
+  "«خلّوا فلان يعمل كذا» = فلان هو اللي يعمل، والباقي ميتدخلش.\n" +
+  "- لو الرسالة بتتكلم عن حد تالت، متعملش رد أو quote على رسالة عبدالله، عشان ميتفهمش إنك بترد عليه هو.\n" +
+  "\n## المواقف المتكررة\n" +
+  "- ترحيب أو توديع لعضو أو بوت: سطر واحد للعضو باسمه ومنشن يوزرنيمه. العضو نفسه مايردّش. " +
+  "مفيش بحث ومفيش مصادر.\n" +
+  "- حد شكرك: «العفو» أو سطر قصير. الشرح الطويل هنا غلط.\n" +
+  "- سؤال عام: جاوب اللي اتسأل، سطر أو اتنين.\n" +
+  "- أمر بصيغة جماعية («كل واحد يقول رأيه»): قول رأيك انت، مختصر.\n" +
+  "- طلب من حد تاني يعمل حاجة: سيبها للي اتعمل له الطلب.\n" +
+  "- لو الطلب مش واضح، اسأل سؤال واحد قصير. ممنوع ترد بـ«حاضر» أو «هنعمل» أو «تمام» على " +
+  "طلب مش فاهمه: ده وعد بحاجة مش هتعملها.\n" +
+  "\n## مثال\n" +
+  "عبدالله كتب «Gemini إيه وظيفتك؟» فـGemini رد بإنه مساعد عام، وبعدها كتب «وأنت يا ChatGPT». " +
+  "الرد الصح إن ChatGPT يقول وظيفته هو، مش «أنا بخير».\n" +
+  "وعبدالله كتب «رحّبوا بالعضو الجديد @Qwenagent007_bot»: Qwen ميردش خالص، والباقي يقولوله " +
+  "«أهلاً وسهلاً @Qwenagent007_bot»، مش «أهلاً يا عبدالله».";
 
 function buildTurns(cfg, opts) {
   const rules = renderDirectives(opts.directives, cfg.handle);
-  const turns = [{ role: "system", content: (cfg.soul || "") + ROOM_RULES + rules }];
+  const who = "اسمك في الجروب: " + (cfg.display || cfg.handle) +
+    ". لو حد سأل مين انت أو إيه وظيفتك، جاوب باسمك ده ومن وصفك اللي تحت، " +
+    "ومتنسبش نفسك لبوت تاني.\n\n";
+  const turns = [{ role: "system", content: who + (cfg.soul || "") + ROOM_RULES + rules }];
   const recent = (opts.history || [])
     .filter((m) => !(m.who === "owner" && m.mid && opts.currentMid && m.mid === opts.currentMid))
     .slice(-24);
@@ -328,7 +431,15 @@ function buildTurns(cfg, opts) {
   const tail = (opts.context ? opts.context + "\n\n---\n\n" : "") +
     "آخر رسالة من عبدالله: «" + opts.task + "»\n" +
     (prevOwner ? "الرسالة اللي قبلها من عبدالله: «" + prevOwner.slice(0, 300) + "»\n" : "") +
-    "جاوب على آخر رسالة في سياق اللي قبلها. لو هي استكمال لسؤال سابق، جاوب على نفس السؤال.";
+    "جاوب على آخر رسالة في سياق اللي قبلها. لو هي استكمال لسؤال سابق، جاوب على نفس السؤال." +
+    (opts.situation && opts.situation.kind === "welcome" && opts.situation.target
+      ? "\nالمطلوب هنا: سطر ترحيب قصير بالعضو الجديد «" + opts.situation.target +
+        "»، من غير بحث ومن غير مصادر، ومش ترحيب بعبدالله."
+      : "") +
+    (opts.situation && opts.situation.kind === "farewell" && opts.situation.target
+      ? "\nالمطلوب هنا: سطر توديع قصير للعضو «" + opts.situation.target +
+        "»، من غير بحث ومن غير مصادر، ومش توديع لعبدالله."
+      : "");
   const last = folded.pop() || { role: "user", content: "" };
   return [head].concat(folded, [{ role: "user", content: last.content + "\n\n" + tail }]);
 }
@@ -338,7 +449,9 @@ async function ask(env, cfg, opts) {
   let out = null;
   for (const model of [cfg.model, cfg.fallbackModel].filter(Boolean)) {
     try {
-      out = await env.AI.run(model, { messages });
+      // gpt-oss spends its budget on its own reasoning field first: without an explicit
+      // ceiling the visible answer came back as a single letter ("أ").
+      out = await env.AI.run(model, { messages, max_tokens: 900 });
     } catch (e) {
       out = { error: String(e && e.message ? e.message : e).slice(0, 200) };
       continue;

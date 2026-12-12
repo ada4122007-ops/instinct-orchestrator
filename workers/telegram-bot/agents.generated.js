@@ -2,6 +2,7 @@
 export const AGENTS = {
  "chatgpt": {
   "alwaysAnswer": false,
+  "display": "ChatGPT",
   "fallbackModel": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
   "handle": "chatgpt",
   "model": "@cf/openai/gpt-oss-120b",
@@ -20,6 +21,7 @@ export const AGENTS = {
  },
  "gemini": {
   "alwaysAnswer": false,
+  "display": "Gemini",
   "fallbackModel": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
   "handle": "gemini",
   "model": "@cf/openai/gpt-oss-120b",
@@ -38,6 +40,7 @@ export const AGENTS = {
  },
  "leader": {
   "alwaysAnswer": false,
+  "display": "القائد",
   "fallbackModel": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
   "handle": "leader",
   "model": "@cf/openai/gpt-oss-120b",
@@ -54,6 +57,7 @@ export const AGENTS = {
  },
  "manus": {
   "alwaysAnswer": false,
+  "display": "Manus",
   "fallbackModel": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
   "handle": "manus",
   "model": "@cf/openai/gpt-oss-120b",
@@ -70,6 +74,7 @@ export const AGENTS = {
  },
  "opencode": {
   "alwaysAnswer": false,
+  "display": "opencode",
   "fallbackModel": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
   "handle": "opencode",
   "model": "@cf/openai/gpt-oss-120b",
@@ -86,6 +91,7 @@ export const AGENTS = {
  },
  "perplexity": {
   "alwaysAnswer": false,
+  "display": "Perplexity",
   "fallbackModel": "@cf/openai/gpt-oss-120b",
   "handle": "perplexity",
   "model": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
@@ -105,6 +111,7 @@ export const AGENTS = {
  },
  "qwen": {
   "alwaysAnswer": false,
+  "display": "Qwen",
   "fallbackModel": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
   "handle": "qwen",
   "model": "@cf/openai/gpt-oss-120b",
