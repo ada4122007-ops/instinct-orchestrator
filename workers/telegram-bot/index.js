@@ -50,11 +50,18 @@ export default {
     const task = text.replace(new RegExp("@" + mine, "ig"), " ").replace(/\s+/g, " ").trim();
     if (!task) return ok();
 
+    const started = Date.now();
     let answer;
     try {
       answer = await ask(env, cfg, task);
     } catch (e) {
       answer = "حصلت مشكلة في الموديل: " + String(e && e.message ? e.message : e).slice(0, 200);
+    }
+    const ms = Date.now() - started;
+    // ?dry=1 answers the caller instead of the chat: it is how the path is measured
+    // and checked without putting a word in anybody's Telegram.
+    if (url.searchParams.get("dry") === "1") {
+      return Response.json({ ok: true, agent: cfg.handle, ms: ms, answer: answer });
     }
     await send(env, cfg, msg.chat.id, answer, msg.message_id);
     return ok();
