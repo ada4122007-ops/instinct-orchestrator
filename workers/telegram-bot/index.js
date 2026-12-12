@@ -24,6 +24,7 @@ export class History {
   async fetch(request) {
     const msgs = (await this.state.storage.get("msgs")) || [];
     const directives = (await this.state.storage.get("directives")) || [];
+    const joins = (await this.state.storage.get("joins")) || [];
     if (request.method === "DELETE") {
       const body = await request.json().catch(() => ({}));
       const drop = new Set((body.mids || []).map(String));
@@ -40,13 +41,23 @@ export class History {
         await this.state.storage.put("directives", next);
         return Response.json({ ok: true, directives: next.length });
       }
+      if (item.kind === "join") {
+        // Who just walked in, so "رحّبوا بالعضو الجديد" knows who it means even when the
+        // owner does not name them.
+        if (joins.some((j) => String(j.id) === String(item.id))) {
+          return Response.json({ ok: true, joins: joins.length });
+        }
+        const next = joins.concat([item]).slice(-20);
+        await this.state.storage.put("joins", next);
+        return Response.json({ ok: true, joins: next.length });
+      }
       const dup = msgs.some((m) => m.mid && item.mid && m.mid === item.mid && m.who === item.who);
       if (dup) return Response.json({ ok: true, count: msgs.length });
       const next = msgs.concat([item]).slice(-40);
       await this.state.storage.put("msgs", next);
       return Response.json({ ok: true, count: next.length });
     }
-    return Response.json({ msgs: msgs, directives: directives });
+    return Response.json({ msgs: msgs, directives: directives, joins: joins });
   }
 }
 
@@ -89,6 +100,28 @@ function isFollowUp(text) {
   if (!t) return false;
   if (/^(طب|طيب|و)?\s*(و?أنت|و?انت|و?انتو|و?أنتم)$/i.test(t)) return true;
   return t.split(/\s+/).length <= 4 && /(و?أنت|و?انت)\b/.test(t);
+}
+
+// The last person to join the room. A bot we know is named by its handle so it can stay
+// out of its own welcome; a person is named by name and username so the greeting can
+// address them.
+function lastJoiner(joins, msgs) {
+  const list = joins || [];
+  if (list.length) {
+    const j = list[list.length - 1];
+    const handle = BY_USERNAME[String(j.username || "").toLowerCase()] || "";
+    return { handle: handle, name: j.name || "", username: j.username || "" };
+  }
+  // Nothing recorded yet (a bot added before this code existed): the newest agent in the
+  // room is the one whose first message is the most recent.
+  const firstSeen = new Map();
+  for (const m of msgs || []) {
+    if (m.who && m.who !== "owner" && !firstSeen.has(m.who)) firstSeen.set(m.who, firstSeen.size);
+  }
+  if (!firstSeen.size) return null;
+  const newest = [...firstSeen.entries()].sort((a, b) => b[1] - a[1])[0][0];
+  const cfg = AGENTS[newest];
+  return cfg ? { handle: newest, name: cfg.display || newest, username: cfg.username || "" } : null;
 }
 
 function situationOf(text, mentions, named) {
@@ -171,6 +204,15 @@ export default {
       return ok();
     }
     const msg = update.message || update.edited_message;
+    if (msg && msg.new_chat_members && msg.new_chat_members.length) {
+      for (const person of msg.new_chat_members) {
+        await remember(env, msg.chat.id, {
+          kind: "join", id: person.id, name: person.first_name || "",
+          username: person.username || "", ts: Date.now(), mid: msg.message_id,
+        });
+      }
+      return ok();
+    }
     if (!msg || !msg.text) return ok();
     if (msg.from && msg.from.is_bot) return ok();
 
@@ -191,8 +233,15 @@ export default {
     const lastSpeaker = [...(memory.msgs || [])].reverse()
       .find((m) => m.who && m.who !== "owner");
     const situation = situationOf(text, mentions, named);
-    const welcome = situation.target && (situation.kind === "welcome" || situation.kind === "farewell")
+    const newMember = situation.kind === "welcome" && !situation.target
+      ? lastJoiner(memory.joins, memory.msgs) : null;
+    if (newMember) situation.target = newMember.handle || "";
+    let welcome = situation.target && (situation.kind === "welcome" || situation.kind === "farewell")
       ? situation.target : "";
+    if (situation.kind === "welcome" && newMember && !newMember.handle) {
+      // a person joined, not one of us: everybody greets them, nobody stays out
+      welcome = "";
+    }
     let addressed;
     if (isPrivate) {
       addressed = true;
@@ -245,7 +294,8 @@ export default {
     let sources = [];
     try {
       // A greeting is not a research question: searching it returned study-time advice.
-      const found = cfg.search && env.TAVILY_API_KEY && !welcome ? await search(env, task) : null;
+      const greeting = situation.kind === "welcome" || situation.kind === "farewell";
+      const found = cfg.search && env.TAVILY_API_KEY && !greeting ? await search(env, task) : null;
       if (found) sources = found.sources;
       answer = await ask(env, cfg, {
         task: task,
@@ -254,6 +304,8 @@ export default {
         directives: memory.directives,
         currentMid: msg.message_id,
         situation: situation,
+        newMemberName: newMember ? newMember.name : "",
+        newMemberUsername: newMember ? newMember.username : "",
       });
     } catch (e) {
       answer = "حصلت مشكلة في الموديل: " + String(e && e.message ? e.message : e).slice(0, 200);
@@ -263,7 +315,9 @@ export default {
     // and checked without putting a word in anybody's Telegram.
     if (url.searchParams.get("dry") === "1") {
       if (url.searchParams.get("mem") === "1") {
-        await remember(env, msg.chat.id, { who: cfg.handle, text: answer, ts: Date.now(), mid: msg.message_id });
+        // ms travels with the answer: the room's memory is also how a real reply's
+    // round-trip time can be reported without guessing.
+    await remember(env, msg.chat.id, { who: cfg.handle, text: answer, ts: Date.now(), mid: msg.message_id, ms: ms });
       }
       return Response.json({ ok: true, agent: cfg.handle, ms: ms, answer: answer,
                              sources: sources, hist: (history || []).length,
@@ -289,10 +343,10 @@ async function readMemory(env, chatId) {
     if (!stub) return { msgs: [], directives: [] };
     const r = await stub.fetch("https://history/", { method: "GET" });
     const doc = await r.json();
-    if (Array.isArray(doc)) return { msgs: doc, directives: [] };
-    return { msgs: doc.msgs || [], directives: doc.directives || [] };
+    if (Array.isArray(doc)) return { msgs: doc, directives: [], joins: [] };
+    return { msgs: doc.msgs || [], directives: doc.directives || [], joins: doc.joins || [] };
   } catch (e) {
-    return { msgs: [], directives: [] };
+    return { msgs: [], directives: [], joins: [] };
   }
 }
 
@@ -432,9 +486,10 @@ function buildTurns(cfg, opts) {
     "آخر رسالة من عبدالله: «" + opts.task + "»\n" +
     (prevOwner ? "الرسالة اللي قبلها من عبدالله: «" + prevOwner.slice(0, 300) + "»\n" : "") +
     "جاوب على آخر رسالة في سياق اللي قبلها. لو هي استكمال لسؤال سابق، جاوب على نفس السؤال." +
-    (opts.situation && opts.situation.kind === "welcome" && opts.situation.target
-      ? "\nالمطلوب هنا: سطر ترحيب قصير بالعضو الجديد «" + opts.situation.target +
-        "»، من غير بحث ومن غير مصادر، ومش ترحيب بعبدالله."
+    (opts.situation && opts.situation.kind === "welcome" && (opts.situation.target || opts.newMemberName)
+      ? "\nالمطلوب هنا: سطر ترحيب قصير بالعضو الجديد «" + (opts.newMemberName || opts.situation.target) +
+        (opts.newMemberUsername ? "» ومنشن @" + opts.newMemberUsername : "»") +
+        "، من غير بحث ومن غير مصادر، ومش ترحيب بعبدالله."
       : "") +
     (opts.situation && opts.situation.kind === "farewell" && opts.situation.target
       ? "\nالمطلوب هنا: سطر توديع قصير للعضو «" + opts.situation.target +
