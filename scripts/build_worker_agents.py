@@ -48,6 +48,9 @@ def main():
             # The name it answers to, and the name it gives when asked who it is.
             "display": entry.get("name") or handle,
             "names": names,
+            # Muse answers from muse.ai through the cloud browser, not from a model:
+            # the Worker queues the message and the bridge posts the real reply.
+            "bridge": handle == "muse",
             # The researcher's work needs pages it actually read.
             "search": handle == "perplexity",
             # The owner's rule (2026-12-12 10:35): a group message that names nobody

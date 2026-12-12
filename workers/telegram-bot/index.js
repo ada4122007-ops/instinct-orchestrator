@@ -25,6 +25,7 @@ export class History {
     const msgs = (await this.state.storage.get("msgs")) || [];
     const directives = (await this.state.storage.get("directives")) || [];
     const joins = (await this.state.storage.get("joins")) || [];
+    const pending = (await this.state.storage.get("pending")) || [];
     if (request.method === "DELETE") {
       const body = await request.json().catch(() => ({}));
       const drop = new Set((body.mids || []).map(String));
@@ -40,6 +41,18 @@ export class History {
         const next = directives.concat([item]).slice(-60);
         await this.state.storage.put("directives", next);
         return Response.json({ ok: true, directives: next.length });
+      }
+      if (item.kind === "pending") {
+        if (pending.some((q) => q.id === item.id)) return Response.json({ ok: true, pending: pending.length });
+        const next = pending.concat([item]).slice(-50);
+        await this.state.storage.put("pending", next);
+        return Response.json({ ok: true, pending: next.length });
+      }
+      if (item.kind === "answer") {
+        const found = pending.find((q) => q.id === item.id);
+        const next = pending.filter((q) => q.id !== item.id);
+        await this.state.storage.put("pending", next);
+        return Response.json({ ok: true, item: found || null, pending: next.length });
       }
       if (item.kind === "join") {
         // Who just walked in, so "رحّبوا بالعضو الجديد" knows who it means even when the
@@ -57,7 +70,7 @@ export class History {
       await this.state.storage.put("msgs", next);
       return Response.json({ ok: true, count: next.length });
     }
-    return Response.json({ msgs: msgs, directives: directives, joins: joins });
+    return Response.json({ msgs: msgs, directives: directives, joins: joins, pending: pending });
   }
 }
 
@@ -191,6 +204,37 @@ export default {
       });
       return new Response(await r.text(), { headers: { "content-type": "application/json" } });
     }
+    if (agent === "_muse") {
+      // The bridge: what is waiting for a browser turn, and the answer coming back.
+      if (!env.MUSE_BRIDGE_SECRET || secret !== env.MUSE_BRIDGE_SECRET) {
+        return new Response("forbidden", { status: 403 });
+      }
+      const stub = await historyStub(env, BRIDGE_QUEUE);
+      if (!stub) return new Response("no queue", { status: 503 });
+      if (request.method === "GET") {
+        const doc = await (await stub.fetch("https://history/", { method: "GET" })).json();
+        return Response.json({ pending: doc.pending || [] });
+      }
+      let body = {};
+      try { body = await request.json(); } catch (e) { return new Response("bad json", { status: 400 }); }
+      const done = await (await stub.fetch("https://history/", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ kind: "answer", id: body.id }),
+      })).json();
+      const item = done.item;
+      if (!item) return Response.json({ ok: false, reason: "not in the queue" });
+      const text = String(body.text || "").slice(0, 4000);
+      if (!text) return Response.json({ ok: false, reason: "empty answer" });
+      const cfgMuse = AGENTS.muse;
+      if (!cfgMuse) return Response.json({ ok: false, reason: "no muse agent" });
+      try {
+        await send(env, cfgMuse, item.chat, text, null);
+      } catch (e) {
+        return Response.json({ ok: false, reason: String(e && e.message ? e.message : e).slice(0, 120) });
+      }
+      return Response.json({ ok: true, sent: true, chat: item.chat });
+    }
     const cfg = AGENTS[agent];
     if (!cfg) return new Response("unknown agent", { status: 404 });
     if (!env.WEBHOOK_SECRET || secret !== env.WEBHOOK_SECRET) {
@@ -229,6 +273,22 @@ export default {
     //   - a message that mentions nobody is for everybody.
     const isPrivate = msg.chat && msg.chat.type === "private";
     const anyMention = mentions.length > 0 || named.size > 0;
+    if (cfg.bridge) {
+      // Muse has no API: the message is queued for a real muse.ai turn and answered from
+      // there. The ack goes out in the same second so the room is never left hanging.
+      const id = msg.chat.id + ":" + msg.message_id;
+      await remember(env, BRIDGE_QUEUE, {
+        kind: "pending", id: id, chat: msg.chat.id, mid: msg.message_id,
+        text: task, who: "owner", ts: Date.now(),
+      });
+      const ack = "وصلتني، بفكر فيها وباجي بالجواب حالًا.";
+      if (!isDry) {
+        try { await send(env, cfg, msg.chat.id, ack, msg.message_id); } catch (e) { /* the queue still holds it */ }
+      }
+      return isDry ? Response.json({ ok: true, agent: cfg.handle, bridged: true, ack: ack, id: id })
+                   : ok();
+    }
+
     const memory = await readMemory(env, msg.chat.id);
     const lastSpeaker = [...(memory.msgs || [])].reverse()
       .find((m) => m.who && m.who !== "owner");
@@ -330,6 +390,10 @@ export default {
     return ok();
   },
 };
+
+// Requests waiting for a browser turn (Muse has no API: its answer comes from muse.ai
+// driven in the cloud browser). One queue for every chat, so the bridge reads them all.
+const BRIDGE_QUEUE = "__bridge__";
 
 async function historyStub(env, chatId) {
   if (!env.HISTORY) return null;

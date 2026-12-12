@@ -2,6 +2,7 @@
 export const AGENTS = {
  "chatgpt": {
   "alwaysAnswer": false,
+  "bridge": false,
   "display": "ChatGPT",
   "fallbackModel": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
   "handle": "chatgpt",
@@ -21,6 +22,7 @@ export const AGENTS = {
  },
  "gemini": {
   "alwaysAnswer": false,
+  "bridge": false,
   "display": "Gemini",
   "fallbackModel": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
   "handle": "gemini",
@@ -40,6 +42,7 @@ export const AGENTS = {
  },
  "leader": {
   "alwaysAnswer": false,
+  "bridge": false,
   "display": "القائد",
   "fallbackModel": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
   "handle": "leader",
@@ -57,6 +60,7 @@ export const AGENTS = {
  },
  "manus": {
   "alwaysAnswer": false,
+  "bridge": false,
   "display": "Manus",
   "fallbackModel": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
   "handle": "manus",
@@ -74,6 +78,7 @@ export const AGENTS = {
  },
  "opencode": {
   "alwaysAnswer": false,
+  "bridge": false,
   "display": "opencode",
   "fallbackModel": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
   "handle": "opencode",
@@ -91,6 +96,7 @@ export const AGENTS = {
  },
  "perplexity": {
   "alwaysAnswer": false,
+  "bridge": false,
   "display": "Perplexity",
   "fallbackModel": "@cf/openai/gpt-oss-120b",
   "handle": "perplexity",
@@ -111,6 +117,7 @@ export const AGENTS = {
  },
  "qwen": {
   "alwaysAnswer": false,
+  "bridge": false,
   "display": "Qwen",
   "fallbackModel": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
   "handle": "qwen",

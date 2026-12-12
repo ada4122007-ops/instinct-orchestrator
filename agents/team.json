@@ -104,6 +104,22 @@
     "كوين",
     "qwen"
    ]
+  },
+  {
+   "handle": "muse",
+   "name": "Muse",
+   "description": "المنفّذ الرئيسي: بيتكلم من muse.ai عبر متصفح السحابة، مفيش موديل وسيط",
+   "soul": "souls/muse.md",
+   "requires": [
+    "browser"
+   ],
+   "enabled": true,
+   "served": true,
+   "aliases": [
+    "Muse",
+    "ميوز",
+    "ميوس"
+   ]
   }
  ]
 }
