@@ -1,13 +1,22 @@
-name: manus-bot-probe
-# What proves the manus bot without sending a message to anybody:
+name: agent-bot-probe
+# What proves one agent's own bot without sending a message to anybody:
 #   1. getMe - who the token is (username and id, never the token)
-#   2. --route - how a direct message to that bot routes, through the real parser
-#      and the real room config
-# The room is never started here and nothing is written to Telegram. The Arabic
-# answer from the manus capability is proved by capability-probe.yml, which runs a
-# real task through the real queue.
+#   2. --agents / --route - the team as the room sees it, and how a direct message to
+#      that bot routes, through the real parser and the real room config
+# The room is never started here and nothing is written to Telegram. A real Arabic
+# answer from a capability is proved by capability-probe.yml, which runs a real task
+# through the real queue.
 on:
   workflow_dispatch:
+    inputs:
+      agent:
+        description: "Which agent's bot to probe"
+        required: true
+        default: "manus"
+        type: choice
+        options:
+          - manus
+          - opencode
 permissions:
   contents: read
 jobs:
@@ -15,7 +24,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
-      TELEGRAM_ROOM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_MANUS }}
+      AGENT: ${{ github.event.inputs.agent }}
+      TG_MANUS: ${{ secrets.TELEGRAM_BOT_MANUS }}
+      TG_OPENCODE: ${{ secrets.TELEGRAM_BOT_OPENCODE }}
       TG_OWNER_ID: ${{ vars.TG_OWNER_ID }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       GEMINI_MODELS: "gemini-3.5-flash-lite,gemini-3.5-flash,gemini-3-flash-preview"
@@ -28,22 +39,22 @@ jobs:
       OPENROUTER_MODELS: "meta/muse-ember-1.1:free,nvidia/nemotron-3.5-super-vl:free"
     steps:
       - uses: actions/checkout@v4
-      - name: Who is the manus bot
+      - name: Who is this bot
         run: |
           set -eu
-          if [ -z "${TELEGRAM_ROOM_BOT_TOKEN:-}" ]; then
-            echo "::notice::manus has no bot token yet (secret TELEGRAM_BOT_MANUS); nothing to ask."
-            exit 0
-          fi
           python3 - <<'PY'
           import json, os, urllib.request
-          token = os.environ["TELEGRAM_ROOM_BOT_TOKEN"]
+          agent = os.environ["AGENT"]
+          token = os.environ.get("TG_" + agent.upper()) or ""
+          if not token:
+              print("%s has no bot token secret yet; nothing to ask." % agent)
+              raise SystemExit(0)
           with urllib.request.urlopen(
                   "https://api.telegram.org/bot%s/getMe" % token, timeout=20) as r:
               me = json.loads(r.read().decode())["result"]
-          print("manus  @%s  id=%s  token ok" % (me.get("username"), me.get("id")))
+          print("%s  @%s  id=%s  token ok" % (agent, me.get("username"), me.get("id")))
           PY
-      - name: How a direct message to manus routes
+      - name: How a direct message to it routes
         run: |
           set -eu
           DIR="$RUNNER_TEMP/room"
@@ -51,11 +62,12 @@ jobs:
           python3 - "$DIR" <<'PY'
           import json, os, sys
           d = sys.argv[1]
+          agent = os.environ["AGENT"]
           owner = int(os.environ["TG_OWNER_ID"])
           doc = {
               "base_dir": os.path.join(d, "data"),
               "queue": "inbox",
-              "token_env": "TELEGRAM_ROOM_BOT_TOKEN",
+              "token_env": "TG_" + agent.upper(),
               "token_file": None,
               "allowed_chats": [owner],
               "allowed_users": [owner],
@@ -67,11 +79,11 @@ jobs:
               "task_timeout": 3600,
               "stall_notice": 120,
               "send_interval": 1.0,
-              "default_agent": "manus",
-              "rooms": [{"chat_id": owner, "agent": "manus"}],
-              "agent_bots": {"manus": "Manusagent005_bot"},
+              "default_agent": agent,
+              "rooms": [{"chat_id": owner, "agent": agent}],
+              "agent_bots": {"manus": "Manusagent005_bot", "opencode": "Opencode004_bot"},
               "leader": {"enabled": False, "timeout": 30},
-              "redact_env": ["TELEGRAM_ROOM_BOT_TOKEN", "GEMINI_API_KEY",
+              "redact_env": ["TG_MANUS", "TG_OPENCODE", "GEMINI_API_KEY",
                              "GROQ_API_KEY", "OPENROUTER_API_KEY"],
               "log_file": os.path.join(d, "telegram.log"),
               "token_guard": {"enabled": True,

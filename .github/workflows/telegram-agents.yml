@@ -38,7 +38,7 @@ jobs:
       TG_ALLOWED_USERS: ${{ vars.TG_OWNER_ID }}
       TG_LEADER: "0"
       TG_DEFAULT_AGENT: gemini
-      TG_AGENT_BOTS: '{"gemini":"Geminiagent001_bot","perplexity":"Perplexityagent003_bot","chatgpt":"Chatgptagent002_bot","manus":"Manusagent005_bot"}'
+      TG_AGENT_BOTS: '{"gemini":"Geminiagent001_bot","perplexity":"Perplexityagent003_bot","chatgpt":"Chatgptagent002_bot","manus":"Manusagent005_bot","opencode":"Opencode004_bot"}'
       TG_TOKEN_ENV: TELEGRAM_ROOM_BOT_TOKEN
       TELEGRAM_ROOM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_GEMINI }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -136,7 +136,7 @@ jobs:
       TG_ALLOWED_USERS: ${{ vars.TG_OWNER_ID }}
       TG_LEADER: "0"
       TG_DEFAULT_AGENT: perplexity
-      TG_AGENT_BOTS: '{"gemini":"Geminiagent001_bot","perplexity":"Perplexityagent003_bot","chatgpt":"Chatgptagent002_bot","manus":"Manusagent005_bot"}'
+      TG_AGENT_BOTS: '{"gemini":"Geminiagent001_bot","perplexity":"Perplexityagent003_bot","chatgpt":"Chatgptagent002_bot","manus":"Manusagent005_bot","opencode":"Opencode004_bot"}'
       TG_TOKEN_ENV: TELEGRAM_ROOM_BOT_TOKEN
       TELEGRAM_ROOM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_PERPLEXITY }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -234,7 +234,7 @@ jobs:
       TG_ALLOWED_USERS: ${{ vars.TG_OWNER_ID }}
       TG_LEADER: "0"
       TG_DEFAULT_AGENT: chatgpt
-      TG_AGENT_BOTS: '{"gemini":"Geminiagent001_bot","perplexity":"Perplexityagent003_bot","chatgpt":"Chatgptagent002_bot","manus":"Manusagent005_bot"}'
+      TG_AGENT_BOTS: '{"gemini":"Geminiagent001_bot","perplexity":"Perplexityagent003_bot","chatgpt":"Chatgptagent002_bot","manus":"Manusagent005_bot","opencode":"Opencode004_bot"}'
       TG_TOKEN_ENV: TELEGRAM_ROOM_BOT_TOKEN
       TELEGRAM_ROOM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_CHATGPT }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -332,7 +332,7 @@ jobs:
       TG_ALLOWED_USERS: ${{ vars.TG_OWNER_ID }}
       TG_LEADER: "0"
       TG_DEFAULT_AGENT: opencode
-      TG_AGENT_BOTS: '{"gemini":"Geminiagent001_bot","perplexity":"Perplexityagent003_bot","chatgpt":"Chatgptagent002_bot","manus":"Manusagent005_bot"}'
+      TG_AGENT_BOTS: '{"gemini":"Geminiagent001_bot","perplexity":"Perplexityagent003_bot","chatgpt":"Chatgptagent002_bot","manus":"Manusagent005_bot","opencode":"Opencode004_bot"}'
       TG_TOKEN_ENV: TELEGRAM_ROOM_BOT_TOKEN
       TELEGRAM_ROOM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_OPENCODE }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -346,6 +346,15 @@ jobs:
       OPENROUTER_MODELS: "meta/muse-ember-1.1:free,nvidia/nemotron-3.5-super-vl:free"
     steps:
       - uses: actions/checkout@v4
+
+      - name: Install opencode (the coding agent this bot answers with)
+        # Best effort: a session without it has no worker for the opencode
+        # capability, and the room says so instead of pretending it ran.
+        run: |
+          set +e
+          curl -fsSL https://opencode.ai/install | bash
+          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
+          "$HOME/.opencode/bin/opencode" --version || true
       - name: Restore state
         run: |
           set -eu
@@ -430,7 +439,7 @@ jobs:
       TG_ALLOWED_USERS: ${{ vars.TG_OWNER_ID }}
       TG_LEADER: "0"
       TG_DEFAULT_AGENT: manus
-      TG_AGENT_BOTS: '{"gemini":"Geminiagent001_bot","perplexity":"Perplexityagent003_bot","chatgpt":"Chatgptagent002_bot","manus":"Manusagent005_bot"}'
+      TG_AGENT_BOTS: '{"gemini":"Geminiagent001_bot","perplexity":"Perplexityagent003_bot","chatgpt":"Chatgptagent002_bot","manus":"Manusagent005_bot","opencode":"Opencode004_bot"}'
       TG_TOKEN_ENV: TELEGRAM_ROOM_BOT_TOKEN
       TELEGRAM_ROOM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_MANUS }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -529,7 +538,7 @@ jobs:
       TG_ALLOWED_USERS: ${{ vars.TG_OWNER_ID }}
       TG_LEADER: "1"
       TG_DEFAULT_AGENT: leader
-      TG_AGENT_BOTS: '{"gemini":"Geminiagent001_bot","perplexity":"Perplexityagent003_bot","chatgpt":"Chatgptagent002_bot","manus":"Manusagent005_bot"}'
+      TG_AGENT_BOTS: '{"gemini":"Geminiagent001_bot","perplexity":"Perplexityagent003_bot","chatgpt":"Chatgptagent002_bot","manus":"Manusagent005_bot","opencode":"Opencode004_bot"}'
       TG_TOKEN_ENV: TELEGRAM_ROOM_BOT_TOKEN
       TELEGRAM_ROOM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_LEADER }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}

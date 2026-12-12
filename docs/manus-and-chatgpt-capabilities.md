@@ -63,3 +63,14 @@ worker and the room does not change.
 Evidence to run: `manus-bot-probe.yml` (who the token is, and how a DM to it routes,
 with nothing sent to Telegram) and `capability-probe.yml` (a real Arabic answer from
 the manus capability through the real queue).
+
+### The opencode bot, the same shape (2026-12-12)
+
+"Telegram bot token - opencode" is a BotFather token too: `getMe` answers
+`@Opencode004_bot`, id 9236968617. It is now `TELEGRAM_BOT_OPENCODE`, added to
+`TG_AGENT_BOTS`, and listed in `bots-health.yml` beside the others.
+
+One difference from the other bots: opencode is the only agent whose answer needs a
+binary on the runner, so its job in `telegram-agents.yml` installs it first. Without
+that step the bot polls and replies, and every task it takes has no worker for its own
+capability.
