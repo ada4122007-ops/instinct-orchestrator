@@ -98,9 +98,20 @@ async function ask(env, cfg, task, context) {
 
 // Workers AI does not answer every model with the same shape: a plain text model
 // gives {response}, an OpenAI-compatible one gives {choices:[{message:{content}}]}.
+// A chat model sometimes hands back its own control tokens ("<|start|>assistant",
+// "<|channel|>") instead of an answer. Those are not words for a person: strip them,
+// and treat what is left as nothing so the next model gets the turn.
+function clean(text) {
+  return String(text || "")
+    .replace(/<\|[^|]*\|>/g, " ")
+    .replace(/[ \t]+/g, " ")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
 function pickText(out) {
   if (!out) return "";
-  if (typeof out === "string") return out.trim();
+  if (typeof out === "string") return clean(out);
   const candidates = [
     out.response,
     out.text,
@@ -108,7 +119,8 @@ function pickText(out) {
     out.result && out.result.response,
   ];
   for (const c of candidates) {
-    if (typeof c === "string" && c.trim()) return c.trim();
+    const text = clean(c);
+    if (text) return text;
   }
   return "";
 }
