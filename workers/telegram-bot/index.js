@@ -147,20 +147,29 @@ export default {
 
     const memory = await readMemory(env, msg.chat.id);
     const history = memory.msgs;
+    // The owner's own words belong in the shared memory. Without them the room only
+    // remembers answers, and "وأنت يا ChatGPT" arrives with no question in front of it.
+    // Every bot's webhook gets the same message; the object keeps one copy per mid.
+    if (!(msg.from && msg.from.is_bot)) {
+      await remember(env, msg.chat.id, {
+        who: "owner", text: text.slice(0, 600), ts: Date.now(), mid: msg.message_id,
+      });
+    }
     const directive = detectDirective(text, named);
     if (directive) await rememberDirective(env, msg.chat.id, directive);
     const started = Date.now();
     let answer;
     let sources = [];
     try {
-      const room = renderHistory(history) + renderDirectives(memory.directives, cfg.handle);
-      if (cfg.search && env.TAVILY_API_KEY) {
-        const found = await search(env, task);
-        sources = found.sources;
-        answer = await ask(env, cfg, task, found.context + "\n\n" + room);
-      } else {
-        answer = await ask(env, cfg, task, room);
-      }
+      const found = cfg.search && env.TAVILY_API_KEY ? await search(env, task) : null;
+      if (found) sources = found.sources;
+      answer = await ask(env, cfg, {
+        task: task,
+        context: found ? found.context : "",
+        history: history,
+        directives: memory.directives,
+        currentMid: msg.message_id,
+      });
     } catch (e) {
       answer = "حصلت مشكلة في الموديل: " + String(e && e.message ? e.message : e).slice(0, 200);
     }
@@ -168,8 +177,12 @@ export default {
     // ?dry=1 answers the caller instead of the chat: it is how the path is measured
     // and checked without putting a word in anybody's Telegram.
     if (url.searchParams.get("dry") === "1") {
+      if (url.searchParams.get("mem") === "1") {
+        await remember(env, msg.chat.id, { who: cfg.handle, text: answer, ts: Date.now(), mid: msg.message_id });
+      }
       return Response.json({ ok: true, agent: cfg.handle, ms: ms, answer: answer,
-                             sources: sources });
+                             sources: sources, hist: (history || []).length,
+                             sample: (history || []).slice(-4).map((m) => m.who + ": " + String(m.text || "").slice(0, 50)) });
     }
     await send(env, cfg, msg.chat.id, answer, msg.message_id);
     await remember(env, msg.chat.id, { who: cfg.handle, text: answer, ts: Date.now(), mid: msg.message_id });
@@ -263,11 +276,65 @@ function renderHistory(history) {
     "قبلك — ضيف جديد أو صحّح:\n" + lines.join("\n");
 }
 
-async function ask(env, cfg, task, context) {
-  const messages = [
-    { role: "system", content: cfg.soul || "" },
-    { role: "user", content: context ? context + "\n\n---\n\nالسؤال:\n" + task : task },
-  ];
+// The room is a conversation, so the model gets a conversation: the owner's messages as
+// his turns, the other agents' answers as theirs, and this message last. A single blob of
+// context under one question let a model answer the last line only ("أنا بخير" to a
+// follow-up question), which is exactly what went wrong on 2026-12-12.
+const ROOM_RULES =
+  "\n\n## الجروب\n" +
+  "دي محادثة جروب: عبدالله صاحب الشغل، ومعاه انت وبوتات تانية بترد في نفس الجروب. " +
+  "الرسايل اللي قبليها هي اللي اتقالت فعلًا بالترتيب، وكل رسالة مكتوب قبلها مين قالها.\n" +
+  "- كمّل نفس الموضوع اللي بيتكلموا فيه. لو رسالته استكمال لسؤال سابق (زي «وأنت يا ChatGPT» " +
+  "أو «طب وأنت؟» بعد ما حد سأل بوت تاني)، فجاوب على نفس السؤال عن نفسك انت، " +
+  "وماتحولش الرد لتحية أو «أنا بخير».\n" +
+  "- متكررش اللي بوت تاني قاله. زوّد اللي ناقص أو صحّح.\n" +
+  "- ردك يكون على آخر رسالة من عبدالله بس، بجمل قصيرة، بالعربي المصري اللي بيكتب بيه.\n\n" +
+  "## مثال على اللي مطلوب\n" +
+  "عبدالله كتب «Gemini إيه وظيفتك؟» وGemini رد بإنه مساعد عام. بعدها كتب «وأنت يا ChatGPT». " +
+  "الرد الصح هنا إن ChatGPT يقول وظيفته هو (الكتابة والتخطيط)، مش «أنا بخير». " +
+  "ونفس الحكاية لو كتب «طب وأنت؟» بعد سؤال لبوت تاني: يجاوب على نفس السؤال.\n" +
+  "استكمال زي «وأنت؟» أو «طب وأنت يا فلان» معناه: نفس السؤال اللي اتسأل قبلك، بس ليك انت.\n" +
+  "- لو السؤال عنك انت (مين انت، وظيفتك، دورك)، جاوب من وصفك المكتوب فوق في أول التعليمات دي، " +
+  "وماتنقلش وصف بوت تاني اتقال في المحادثة.";
+
+function buildTurns(cfg, opts) {
+  const rules = renderDirectives(opts.directives, cfg.handle);
+  const turns = [{ role: "system", content: (cfg.soul || "") + ROOM_RULES + rules }];
+  const recent = (opts.history || [])
+    .filter((m) => !(m.who === "owner" && m.mid && opts.currentMid && m.mid === opts.currentMid))
+    .slice(-24);
+  let prevOwner = "";
+  for (const m of recent) {
+    const text = String(m.text || "").slice(0, 500).replace(/\s+/g, " ").trim();
+    if (!text) continue;
+    if (m.who === "owner") {
+      prevOwner = text;
+      turns.push({ role: "user", content: text });
+    } else {
+      turns.push({ role: "assistant", content: text });
+    }
+  }
+  // Some chat models refuse two turns of the same role in a row: fold them together.
+  const folded = [];
+  for (const t of turns.slice(1)) {
+    const last = folded[folded.length - 1];
+    if (last && last.role === t.role) last.content += "\n" + t.content;
+    else folded.push({ role: t.role, content: t.content });
+  }
+  if (folded.length && folded[folded.length - 1].role !== "user") {
+    folded.push({ role: "user", content: "(مفيش رسالة جديدة)" });
+  }
+  const head = turns[0];
+  const tail = (opts.context ? opts.context + "\n\n---\n\n" : "") +
+    "آخر رسالة من عبدالله: «" + opts.task + "»\n" +
+    (prevOwner ? "الرسالة اللي قبلها من عبدالله: «" + prevOwner.slice(0, 300) + "»\n" : "") +
+    "جاوب على آخر رسالة في سياق اللي قبلها. لو هي استكمال لسؤال سابق، جاوب على نفس السؤال.";
+  const last = folded.pop() || { role: "user", content: "" };
+  return [head].concat(folded, [{ role: "user", content: last.content + "\n\n" + tail }]);
+}
+
+async function ask(env, cfg, opts) {
+  const messages = buildTurns(cfg, opts);
   let out = null;
   for (const model of [cfg.model, cfg.fallbackModel].filter(Boolean)) {
     try {
@@ -290,6 +357,8 @@ async function ask(env, cfg, task, context) {
 // and treat what is left as nothing so the next model gets the turn.
 function clean(text) {
   return String(text || "")
+    // a model sometimes copies the transcript's speaker label into its answer
+    .replace(/^\s*(?:\[[^\]]{1,20}\]|(?:رد|قال)\s+[^:\n]{1,20})\s*:\s*/i, "")
     .replace(/<\|[^|]*\|>/g, " ")
     .replace(/[ \t]+/g, " ")
     .replace(/\n{3,}/g, "\n\n")
