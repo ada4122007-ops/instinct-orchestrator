@@ -23,6 +23,7 @@ USERNAMES = {
     "manus": "Manusagent005_bot",
     "opencode": "Opencode004_bot",
     "leader": "Instinctagent006_bot",
+    "muse": "Qwenagent007_bot",
 }
 MODEL = "@cf/openai/gpt-oss-120b"
 FALLBACK = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"

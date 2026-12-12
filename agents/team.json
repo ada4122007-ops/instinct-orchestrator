@@ -88,6 +88,25 @@
     "أوبن كود",
     "اوبن كود"
    ]
+  },
+  {
+   "handle": "muse",
+   "name": "Muse",
+   "description": "المنفّذ الرئيسي: بياخد المهمة كاملة ويجيب النتيجة جاهزة — بحث، كتابة، بناء محتوى",
+   "soul": "souls/muse.md",
+   "requires": [
+    "llm"
+   ],
+   "enabled": true,
+   "served": true,
+   "aliases": [
+    "Muse",
+    "ميوز",
+    "ميوس",
+    "Qwen",
+    "كوين",
+    "qwen"
+   ]
   }
  ]
 }
