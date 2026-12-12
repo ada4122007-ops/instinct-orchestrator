@@ -7,6 +7,10 @@
   "soul": "souls/leader.md",
   "requires": [
    "llm"
+  ],
+  "aliases": [
+   "Leader",
+   "القائد"
   ]
  },
  "agents": [
@@ -20,7 +24,8 @@
    ],
    "aliases": [
     "جيميناي",
-    "gem"
+    "gem",
+    "جيميني"
    ],
    "max_attempts": 3
   },
@@ -34,7 +39,8 @@
    ],
    "aliases": [
     "شات",
-    "gpt"
+    "gpt",
+    "شات جي بي تي"
    ],
    "max_attempts": 2
   },
@@ -50,7 +56,8 @@
     "perplexity",
     "research",
     "researcher",
-    "بحث"
+    "بحث",
+    "بيربليكسيتي"
    ]
   },
   {
@@ -62,7 +69,10 @@
     "manus"
    ],
    "enabled": true,
-   "max_attempts": 2
+   "max_attempts": 2,
+   "aliases": [
+    "مانوس"
+   ]
   },
   {
    "handle": "opencode",
@@ -73,7 +83,11 @@
     "opencode"
    ],
    "enabled": true,
-   "served": true
+   "served": true,
+   "aliases": [
+    "أوبن كود",
+    "اوبن كود"
+   ]
   }
  ]
 }

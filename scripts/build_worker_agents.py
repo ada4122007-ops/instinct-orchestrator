@@ -38,13 +38,19 @@ def main():
             continue
         soul_path = os.path.join(ROOT, "agents", entry["soul"])
         soul = open(soul_path, encoding="utf-8").read() if os.path.exists(soul_path) else ""
+        names = [handle, username]
+        for extra in [entry.get("name")] + list(entry.get("aliases") or []):
+            if extra and extra not in names:
+                names.append(extra)
         agents[handle] = {
             "handle": handle,
+            "names": names,
             # The researcher's work needs pages it actually read.
             "search": handle == "perplexity",
-            # The leader answers any group message without being named; the others
-            # wait to be addressed.
-            "alwaysAnswer": handle == "leader",
+            # The owner's rule (2026-12-12 10:35): a group message that names nobody
+            # is answered by every bot; one that names a bot is answered by that bot
+            # alone. No agent is special-cased here.
+            "alwaysAnswer": False,
             "username": username,
             "tokenEnv": handle.upper() + "_BOT_TOKEN",
             "model": MODEL,

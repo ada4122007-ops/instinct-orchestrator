@@ -11,3 +11,14 @@ binding = "AI"
 # The path secret Telegram must present. Set it with:
 #   wrangler secret put WEBHOOK_SECRET
 # and the bot tokens with: wrangler secret put MANUS_BOT_TOKEN (and one per agent).
+
+# The group's shared memory: one Durable Object per chat, holding the last messages
+# every bot reads before it answers. It ships with the Worker, so it needs no extra
+# permission on the account.
+[[durable_objects.bindings]]
+name = "HISTORY"
+class_name = "History"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["History"]

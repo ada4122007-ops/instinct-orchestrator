@@ -14,6 +14,52 @@ import { AGENTS } from "./agents.generated.js";
 
 const ok = () => new Response("ok");
 
+// The group's shared memory. One object per chat, holding the last messages from
+// everybody: every bot reads it before it answers, so it knows what the others said.
+export class History {
+  constructor(state) {
+    this.state = state;
+  }
+
+  async fetch(request) {
+    const stored = (await this.state.storage.get("msgs")) || [];
+    if (request.method === "POST") {
+      const item = await request.json();
+      // Six bots each see the same owner message: it goes in once.
+      const dup = stored.some((m) => m.mid && item.mid && m.mid === item.mid && m.who === item.who);
+      if (dup) return Response.json({ ok: true, count: stored.length });
+      const next = stored.concat([item]).slice(-40);
+      await this.state.storage.put("msgs", next);
+      return Response.json({ ok: true, count: next.length });
+    }
+    return Response.json(stored);
+  }
+}
+
+// Every word that can name an agent: its handle, its display name, its aliases and
+// its bot username. "جيميناي" and "@Geminiagent001_bot" both point at gemini.
+const NAMED = [];
+for (const [handle, cfg] of Object.entries(AGENTS)) {
+  for (const name of cfg.names || [handle]) {
+    NAMED.push([String(name).toLowerCase(), handle]);
+  }
+}
+
+function namedAgents(text) {
+  const haystack = String(text || "").toLowerCase();
+  const found = new Set();
+  for (const [token, handle] of NAMED) {
+    if (!token) continue;
+    if (/^[a-z0-9_]+$/.test(token)) {
+      const re = new RegExp("(^|[^a-z0-9_@])@?" + token + "([^a-z0-9_]|$)");
+      if (re.test(haystack)) found.add(handle);
+    } else if (haystack.includes(token)) {
+      found.add(handle);
+    }
+  }
+  return found;
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -45,27 +91,48 @@ export default {
       msg.reply_to_message &&
       msg.reply_to_message.from &&
       String(msg.reply_to_message.from.username || "").toLowerCase() === mine;
-    // A private chat is already addressed to this bot: nobody writes there by accident.
-    // In a group, the owner's rule (2026-12-12) is that a bot answers when he names it
-    // or replies to it - except the leader, who answers anything in the group without
-    // being named.
+
+    // The owner's routing rule (2026-12-12 10:35), applied to every bot:
+    //   - a private chat is addressed to this bot;
+    //   - a group message that names a bot is for that bot alone;
+    //   - a group message that names nobody is for everybody.
     const isPrivate = msg.chat && msg.chat.type === "private";
-    const addressed = isPrivate || mentioned || repliedTo || cfg.alwaysAnswer === true;
-    if (!addressed) return ok();
+    let addressed;
+    if (isPrivate) {
+      addressed = true;
+    } else {
+      const named = namedAgents(text);
+      addressed = named.size ? named.has(cfg.handle) : true;
+    }
+    if (!addressed && !mentioned && !repliedTo) {
+      await remember(env, msg.chat.id, { who: "owner", text: text, ts: Date.now(), mid: msg.message_id });
+      return ok();
+    }
+    await remember(env, msg.chat.id, { who: "owner", text: text, ts: Date.now(), mid: msg.message_id });
+    if (msg.from && msg.from.is_bot) {
+      // Rule 3: one bot may reach another when the owner asked for it, and only by
+      // naming it. A bot answering a bot's own message is a loop, not a conversation.
+      const fromBot = msg.from.username && msg.from.username.toLowerCase();
+      const repliedToBot = msg.reply_to_message && msg.reply_to_message.from &&
+        msg.reply_to_message.from.is_bot === true;
+      if (fromBot === mine || !mentioned || repliedToBot) return ok();
+    }
 
     const task = text.replace(new RegExp("@" + mine, "ig"), " ").replace(/\s+/g, " ").trim();
     if (!task) return ok();
 
+    const history = await readHistory(env, msg.chat.id);
     const started = Date.now();
     let answer;
     let sources = [];
     try {
+      const room = renderHistory(history);
       if (cfg.search && env.TAVILY_API_KEY) {
         const found = await search(env, task);
         sources = found.sources;
-        answer = await ask(env, cfg, task, found.context);
+        answer = await ask(env, cfg, task, found.context + "\n\n" + room);
       } else {
-        answer = await ask(env, cfg, task);
+        answer = await ask(env, cfg, task, room);
       }
     } catch (e) {
       answer = "حصلت مشكلة في الموديل: " + String(e && e.message ? e.message : e).slice(0, 200);
@@ -78,9 +145,54 @@ export default {
                              sources: sources });
     }
     await send(env, cfg, msg.chat.id, answer, msg.message_id);
+    await remember(env, msg.chat.id, { who: cfg.handle, text: answer, ts: Date.now(), mid: msg.message_id });
     return ok();
   },
 };
+
+async function historyStub(env, chatId) {
+  if (!env.HISTORY) return null;
+  const id = env.HISTORY.idFromName(String(chatId));
+  return env.HISTORY.get(id);
+}
+
+async function readHistory(env, chatId) {
+  try {
+    const stub = await historyStub(env, chatId);
+    if (!stub) return [];
+    const r = await stub.fetch("https://history/", { method: "GET" });
+    const doc = await r.json();
+    return Array.isArray(doc) ? doc : [];
+  } catch (e) {
+    return [];
+  }
+}
+
+async function remember(env, chatId, item) {
+  try {
+    const stub = await historyStub(env, chatId);
+    if (!stub) return;
+    await stub.fetch("https://history/", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(item),
+    });
+  } catch (e) {
+    /* history is a help, not a reason to fail the answer */
+  }
+}
+
+// What the group said so far, oldest first, so a bot answers with the conversation in
+// front of it - and knows what its teammates already covered.
+function renderHistory(history) {
+  if (!history || !history.length) return "";
+  const lines = history.slice(-30).map((m) => {
+    const who = m.who === "owner" ? "عبدالله" : m.who;
+    return "- " + who + ": " + String(m.text || "").slice(0, 400).replace(/\s+/g, " ");
+  });
+  return "رسايل الجروب قبل كده (الأحدث في الآخر). اقراها كلها، وماتكررش فكرة حد قالها " +
+    "قبلك — ضيف جديد أو صحّح:\n" + lines.join("\n");
+}
 
 async function ask(env, cfg, task, context) {
   const messages = [
