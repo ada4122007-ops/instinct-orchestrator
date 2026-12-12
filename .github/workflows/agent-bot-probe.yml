@@ -17,6 +17,7 @@ on:
         options:
           - manus
           - opencode
+          - leader
 permissions:
   contents: read
 jobs:
@@ -27,6 +28,7 @@ jobs:
       AGENT: ${{ github.event.inputs.agent }}
       TG_MANUS: ${{ secrets.TELEGRAM_BOT_MANUS }}
       TG_OPENCODE: ${{ secrets.TELEGRAM_BOT_OPENCODE }}
+      TG_LEADER: ${{ secrets.TELEGRAM_BOT_LEADER }}
       TG_OWNER_ID: ${{ vars.TG_OWNER_ID }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       GEMINI_MODELS: "gemini-3.5-flash-lite,gemini-3.5-flash,gemini-3-flash-preview"
@@ -82,8 +84,10 @@ jobs:
               "default_agent": agent,
               "rooms": [{"chat_id": owner, "agent": agent}],
               "agent_bots": {"manus": "Manusagent005_bot", "opencode": "Opencode004_bot"},
-              "leader": {"enabled": False, "timeout": 30},
-              "redact_env": ["TG_MANUS", "TG_OPENCODE", "GEMINI_API_KEY",
+              # A leader bot is only useful with its model on: the handoff below
+              # is its decision, not a default.
+              "leader": {"enabled": agent == "leader", "timeout": 30},
+              "redact_env": ["TG_MANUS", "TG_OPENCODE", "TG_LEADER", "GEMINI_API_KEY",
                              "GROQ_API_KEY", "OPENROUTER_API_KEY"],
               "log_file": os.path.join(d, "telegram.log"),
               "token_guard": {"enabled": True,
@@ -99,3 +103,6 @@ jobs:
           echo "--- routing of one Arabic request"
           python3 -m orchestrator.telegram --config "$DIR/telegram.json" \
             --route "افتح https://example.com وقولي العنوان الرئيسي اللي في الصفحة"
+          echo "--- routing of a handoff (what a leader bot is for)"
+          python3 -m orchestrator.telegram --config "$DIR/telegram.json" \
+            --route "خلي جيميناي يشرح لي الفرق بين الذاكرة والنسيان"
