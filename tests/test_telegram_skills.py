@@ -206,30 +206,39 @@ class DispatchTests(unittest.TestCase):
                         max_pending=5, task_timeout=600, stall_notice=60, send_interval=0.0,
                         base_dir=self.dir, clock=clock, sleeper=clock.sleep,
                         addressed_only=False, skills=self.skills)
-        api.push("اعمل لي فيديو بصوت")
+        return bridge
+
+    def make_answering(self, decision):
+        """A bridge that took one message, for the tests that look at the leader's own
+        prompt rather than at what it dispatched."""
+        bridge = self.make(decision)
+        bridge.api.push("اعمل لي فيديو بصوت")
         bridge.poll_once()
-        return queue
+        return bridge
 
     def test_the_agent_gets_the_tools_rules_with_the_task(self):
-        queue = self.make({"action": "dispatch", "agent": "gemini",
-                           "prompt": "اكتب نص الفيديو", "skill": "elevenlabs"})
-        _, task = queue.last_task()
-        prompt = task["prompt"]
+        # The prompt an agent receives, composed the same way dispatch composes it.
+        # The leader no longer dispatches on its own (the owner's rule, 2026-12-12),
+        # so the composition is checked here rather than through a leader decision.
+        bridge = self.make({"action": "reply", "reply": "تمام"})
+        prompt = bridge._compose(self.team.get("gemini"), "اكتب نص الفيديو",
+                                 skill="elevenlabs")
         self.assertIn("ElevenLabs", prompt)
         self.assertIn("How it runs: api (needs_key)", prompt)
         self.assertIn("Needs from the owner", prompt)
         self.assertIn("TASK\nاكتب نص الفيديو", prompt)
 
     def test_the_leader_prompt_carried_the_index(self):
-        self.make({"action": "dispatch", "agent": "gemini", "prompt": "x", "skill": "gamma"})
+        self.make_answering({"action": "dispatch", "agent": "gemini", "prompt": "x",
+                             "skill": "gamma"})
         self.assertIn("TOOL SKILLS", self.last_prompt)
         self.assertIn("gamma", self.last_prompt)
 
     def test_no_tool_named_means_no_tool_section(self):
-        queue = self.make({"action": "dispatch", "agent": "gemini", "prompt": "لخص المحاضرة"})
-        _, task = queue.last_task()
-        self.assertNotIn("TOOL\n", task["prompt"])
-        self.assertIn("TASK\nلخص المحاضرة", task["prompt"])
+        bridge = self.make({"action": "reply", "reply": "تمام"})
+        prompt = bridge._compose(self.team.get("gemini"), "لخص المحاضرة")
+        self.assertNotIn("TOOL\n", prompt)
+        self.assertIn("TASK\nلخص المحاضرة", prompt)
 
 
 class ConfigTests(unittest.TestCase):
